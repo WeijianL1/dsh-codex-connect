@@ -1,6 +1,6 @@
 # Host development dependency security refresh
 
-The repository lockfile resolves `js-yaml` to `4.3.2` and `sharp` to `0.35.4`, with its matching `@img/sharp-*` packages and libvips `1.3.3` distributions. The installed macOS binary reports libheif `1.23.2`. These are the upstream fixes for [GHSA-2883-xcg3-v3hh](https://github.com/advisories/GHSA-2883-xcg3-v3hh) and [GHSA-rgj7-g3m4-5g8c](https://github.com/advisories/GHSA-rgj7-g3m4-5g8c).
+The previous refresh resolved `js-yaml` to `4.3.2` and `sharp` to `0.35.4`, with its matching `@img/sharp-*` packages and libvips `1.3.3` distributions. The installed macOS binary reported libheif `1.23.2`. These were the upstream fixes for [GHSA-2883-xcg3-v3hh](https://github.com/advisories/GHSA-2883-xcg3-v3hh) and [GHSA-rgj7-g3m4-5g8c](https://github.com/advisories/GHSA-rgj7-g3m4-5g8c). The October refresh below supersedes the sharp pin.
 
 ## Reachability and scope
 
@@ -21,3 +21,21 @@ GitHub classifies these paths as development dependencies of this repository. Th
 - Lockfile inspection confirms 28 replacement package entries belong only to js-yaml, sharp and sharp's platform distributions. All root dependency resolutions and declarations remain unchanged; unrelated resolver updates were excluded.
 
 `tests/dependency-security.spec.ts` resolves libraries through their real host consumers rather than installing test-only copies. The tests run in the existing complete check and CI. Main-branch Dependabot closure is separate from local verification and requires merging the lockfile update and GitHub re-evaluation.
+
+## October 2026 fork audit refresh
+
+The fork's complete locked dependency audit found 17 advisories, including seven
+high findings. Consumer-scoped overrides in `pnpm-workspace.yaml` now select
+undici `7.29.1` for jsdom, brace-expansion `5.0.12` for minimatch, source-map-js
+`1.2.2` for PostCSS and css-tree, compression `1.8.2` for the host web server,
+sharp `0.35.5` for local attachments, and the already-used KaTeX `0.18.9` for
+micromark's math extension. Sharp's matching platform packages and libvips
+`1.3.4` are updated together. Each override targets its affected consumer;
+the root manifest and every direct importer resolution remain unchanged,
+including production undici `8.11.2` and the existing pi-ai peer context.
+
+Frozen installation and the current registry audit report zero advisories.
+The native image round trip and math renderer regressions exercise the actual
+consumer dependency paths. These overrides update this repository's host/test
+installation; they do not alter a running DSH service's independently installed
+dependencies. The audit threshold and error handling remain enforced.
