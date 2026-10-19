@@ -7,3 +7,13 @@ allowBuilds:
   protobufjs: false
 
 autoInstallPeers: true
+
+# Scope security patch upgrades to the affected host/test consumers.
+overrides:
+  'jsdom>undici': 7.29.1
+  'minimatch>brace-expansion': 5.0.12
+  'postcss>source-map-js': 1.2.2
+  'css-tree>source-map-js': 1.2.2
+  'micromark-extension-math>katex': 0.18.9
+  '@deepseek-ai/dsh-host-webserver>compression': 1.8.2
+  '@deepseek-ai/dsh-attachment-local>sharp': 0.35.5
