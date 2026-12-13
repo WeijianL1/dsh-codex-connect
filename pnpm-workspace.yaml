@@ -7,3 +7,12 @@ allowBuilds:
   protobufjs: false
 
 autoInstallPeers: true
+
+# The math extension still requests vulnerable KaTeX ^0.16; reuse our patched renderer.
+# Remove after the upstream consumer accepts a patched line and the regression passes without it.
+overrides:
+  'micromark-extension-math@3.1.0>katex': 0.18.9
+  # Fix the audited dev-only minimatch paths without overriding unrelated consumers.
+  'eslint>minimatch': 11.0.13
+  '@eslint/config-array>minimatch': 11.0.13
+  '@typescript-eslint/typescript-estree>minimatch': 11.0.13

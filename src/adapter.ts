@@ -1,77 +1,54 @@
 /** OpenAI Codex adapter assembled from public dsh-llm-pi-ai extension points. */
 
-import { createModels, defaultProviderAuthContext } from '@earendil-works/pi-ai'
-import type { Context as PiContext, Model, MutableModels, Provider, SimpleStreamOptions } from '@earendil-works/pi-ai'
+import type { OpenAICodexReasoningEffort } from './reasoning-contract.ts'
+import { defaultProviderAuthContext, InMemoryCredentialStore } from '@earendil-works/pi-ai'
+import type { Context as PiContext, Provider, SimpleStreamOptions } from '@earendil-works/pi-ai'
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex'
-import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { codexRequestOptions } from './codex-request-options.ts'
+import { codexProviderContext } from './pi-context.ts'
+import { LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions, PreparedAdapterCall, ResolvedRetryPolicy, RetryPolicyConfig, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { deepEqualJson } from '@deepseek-ai/dsh-util-values'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import type { OpenAICodexCredentialStore } from './store.ts'
+import { readOpenAICodexRequestAuth } from './auth.ts'
+import { ConversationSpeedRegistry } from './conversation-speed.ts'
+import { currentCapturedSpeed, currentSpeedRequestAccount, recordSpeedRequestAccount, streamWithSpeedRequestScope } from './speed-request-scope.ts'
+import { projectOpenAICodexSpeedPayload } from './speed-mode-contract.ts'
 import { OPENAI_CODEX_PROVIDER } from './store.ts'
 import type { FastModeRegistry } from './fast-mode.ts'
 import type { OpenAICodexModelCatalogEntry } from './model-contract.ts'
 import { isValidOpenAICodexContextBudget, openAICodexContextLimit } from './model-contract.ts'
+import { OPENAI_CODEX_TRANSPORT, withOpenAICodexModels } from './model-catalog.ts'
 import type { OpenAICodexProxyManager } from './provider-proxy.ts'
+import type { OpenAICodexBackendRequests } from './backend-request.ts'
+import { streamWithNativeCompactionScope, withOpenAICodexNativeCompaction } from './native-compaction.ts'
+import { streamWithCodexRequestDiagnostics, withCodexDiagnosticFetch } from './request-diagnostics.ts'
+import { imageSelectionHandleText } from './image-input-contract.ts'
+import { OpenAICodexPreflightActivity, OPENAI_CODEX_STREAM_IDLE_TIMEOUT_MS } from './preflight-activity.ts'
+import type { OpenAICodexPreflightConfig } from './preflight-activity.ts'
 
-/** Official Codex id supplied when the installed pi-ai catalog predates Astra. */
-export const OPENAI_CODEX_ASTRA_MODEL_ID = 'gpt-6-astra'
+export { OPENAI_CODEX_ASTRA_MODEL_ID, OPENAI_CODEX_TRANSPORT, openAICodexModelCatalog, withOpenAICodexAstra, withOpenAICodexModels } from './model-catalog.ts'
 
-const OPENAI_CODEX_ASTRA_MODEL: Model<'openai-codex-responses'> = {
-  id: OPENAI_CODEX_ASTRA_MODEL_ID,
-  name: 'GPT-6-Astra',
-  api: 'openai-codex-responses',
-  provider: OPENAI_CODEX_PROVIDER,
-  baseUrl: 'https://chatgpt.com/backend-api',
-  reasoning: true,
-  input: ['text', 'image'],
-  // ChatGPT OAuth usage is read from the server; no authoritative token-price schedule is available here.
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  contextWindow: 272_000,
-  maxTokens: 128_000,
-  thinkingLevelMap: { minimal: 'low', xhigh: 'xhigh', max: 'max' },
-  compat: {
-    supportsOpenAIGrammarTools: true,
-    supportsAdditionalTools: true,
-    supportsToolSearch: true,
-  },
+/** Omission preserves ordinary dispatch; authority stays with the live task runtime. */
+export interface OpenAICodexTaskDispatch {
+  /** Explicit legacy-task provider policy; ordinary profiles do not import it. */
+  wrapProvider?: (provider: Provider) => Provider
+  stream(options: GenerateOptions, delegate: (next: GenerateOptions) => AsyncIterable<StreamChunk>): AsyncIterable<StreamChunk>
 }
 
-/** Preserve an upstream Astra entry, or add the official compatibility fallback. */
-export function withOpenAICodexAstra(
-  provider: Provider<'openai-codex-responses'>,
-): Provider<'openai-codex-responses'> {
-  const baseline = provider.getModels()
-  if (baseline.some(model => model.id === OPENAI_CODEX_ASTRA_MODEL_ID)) return provider
-  const models = [OPENAI_CODEX_ASTRA_MODEL, ...baseline]
-  return { ...provider, getModels: () => models }
-}
-
-/** Return a detached copy of the effective Codex model catalog. */
-export function openAICodexModelCatalog(): readonly OpenAICodexModelCatalogEntry[] {
-  return withOpenAICodexAstra(openaiCodexProvider()).getModels().map(model => ({
-    id: model.id, name: model.name, contextWindow: model.contextWindow,
-    ...openAICodexContextLimit(model.id, model.contextWindow),
-  }))
-}
-
-/** Provider idle ceiling used by the composite route. */
-export const OPENAI_CODEX_STREAM_IDLE_TIMEOUT_MS = 300_000
+export { OPENAI_CODEX_STREAM_IDLE_TIMEOUT_MS } from './preflight-activity.ts'
 
 /** rc.2 default maximum base64 image payload retained in one request. */
 export const OPENAI_CODEX_MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024
+/** 0.2.3-alpha.2 default per-request image count used to allocate per-image byte caps. */
+export const OPENAI_CODEX_REQUEST_IMAGE_BUDGET_COUNT = 20
 /** rc.2 default total-pixel budget for one deterministic inline image version. */
 export const OPENAI_CODEX_REQUEST_IMAGE_PIXEL_BUDGET = 2048 * 2048
 /** rc.2 default raw encoded-byte cap for one deterministic inline image version. */
 export const OPENAI_CODEX_REQUEST_IMAGE_MAX_BYTES = 1024 * 1024
-
-/**
- * Use the finite SSE response path for Codex requests. The automatic
- * WebSocket path keeps a session connection for prompt-cache reuse, which
- * can leave one-shot Headless processes alive after their final answer.
- */
-export const OPENAI_CODEX_TRANSPORT = 'sse' as const
 
 /**
  * Give the generic dsh adapter a request-scoped bearer-token entry without
@@ -79,10 +56,6 @@ export const OPENAI_CODEX_TRANSPORT = 'sse' as const
  * the explicit override supplied by this plugin; it never discovers an API
  * key from the environment or persistent api-key credentials.
  */
-function isPayloadRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 /** Add the request-scoped Fast Mode hint without changing auth or other options. */
 export function withOpenAICodexFastMode(
   provider: Provider,
@@ -95,22 +68,35 @@ export function withOpenAICodexFastMode(
       const sessionId = options?.sessionId
       const enabled = provider.id === OPENAI_CODEX_PROVIDER
         && model.provider === OPENAI_CODEX_PROVIDER
+        && model.id !== 'gpt-reserve'
         && fastMode !== undefined
         && fastMode.isEnabled(sessionId)
-      if (!enabled) return streamSimple.call(provider, model, context, options)
+      const scoped = fastMode instanceof ConversationSpeedRegistry
+        && provider.id === OPENAI_CODEX_PROVIDER && model.provider === OPENAI_CODEX_PROVIDER
+      const captured = scoped ? currentCapturedSpeed() ?? fastMode.captureSpeed(sessionId) : undefined
+      const requestedMode = scoped && captured !== undefined ? fastMode.confirmCapturedSpeed(sessionId, captured, {
+        workspace: fastMode.workspaceFor(sessionId), accountKey: currentSpeedRequestAccount(), provider: model.provider, model: model.id,
+      }) : enabled ? 'fast' : 'standard'
+      const mode = requestedMode
+      if (mode === 'standard' && (!scoped || options?.onPayload === undefined)) return streamSimple.call(provider, model, context, options)
       const previousOnPayload = options?.onPayload
       const nextOptions: SimpleStreamOptions = {
         ...options,
         async onPayload(payload, payloadModel) {
           const replaced = await previousOnPayload?.(payload, payloadModel)
           const nextPayload = replaced === undefined ? payload : replaced
-          return isPayloadRecord(nextPayload)
-            ? { ...nextPayload, service_tier: 'priority' }
-            : nextPayload
+          return projectOpenAICodexSpeedPayload(nextPayload, model.provider, model.id, mode)
         },
       }
       return streamSimple.call(provider, model, context, nextOptions)
     },
+  }
+}
+
+/** Reject persisted legacy selections before resolving credentials or provider state. */
+function rejectRetiredReserve(provider: string, model: string): void {
+  if (provider === OPENAI_CODEX_PROVIDER && model === 'gpt-reserve') {
+    throw new LlmError('Luna Reserve has been removed. Select an ordinary model explicitly to continue this conversation. No model request was sent.', 'MODEL_RETIRED')
   }
 }
 
@@ -119,22 +105,32 @@ function requestProvider(
   fastMode?: FastModeRegistry,
   proxyManager?: OpenAICodexProxyManager,
   resolveProxyUrl?: () => string | undefined,
+  backendRequests?: OpenAICodexBackendRequests,
+  wrapProvider?: (provider: Provider) => Provider,
+  preflight?: OpenAICodexPreflightActivity,
 ): Provider {
-  const configured = withOpenAICodexFastMode(provider, fastMode)
+  const ordinary = withOpenAICodexFastMode(withOpenAICodexNativeCompaction(provider), fastMode)
+  const configured = wrapProvider === undefined ? ordinary : wrapProvider(ordinary)
   const streamSimple = configured.streamSimple
   return {
     ...configured,
     streamSimple(model, context: PiContext, options?: SimpleStreamOptions) {
+      const operation = (actualProxyOrigin: string | undefined) => {
+        const diagnosticOptions = withCodexDiagnosticFetch(options, backendRequests)
+        const requestOptions = preflight === undefined ? diagnosticOptions : preflight.wrap(diagnosticOptions, actualProxyOrigin)
+        return streamSimple.call(configured, model, codexProviderContext(context), codexRequestOptions(provider.id, model, requestOptions))
+      }
+      if (backendRequests !== undefined) return backendRequests.runStream(operation)
       const proxyUrl = resolveProxyUrl?.()
-      const operation = () => streamSimple.call(configured, model, context, options)
-      return proxyManager?.runStream(proxyUrl, operation) ?? operation()
+      return proxyManager?.runStream(proxyUrl, () => operation(proxyUrl)) ?? operation(undefined)
     },
     auth: {
       ...provider.auth,
       apiKey: {
         name: 'OpenAI Codex OAuth bearer token',
-        async resolve({ credential }) {
+        async resolve({ credential, signal }) {
           const apiKey = credential?.key
+          if (apiKey !== undefined && apiKey.length > 0) preflight?.activate(signal)
           return apiKey === undefined || apiKey.length === 0
             ? undefined
             : { auth: { apiKey }, source: 'OAuth' }
@@ -144,29 +140,43 @@ function requestProvider(
   }
 }
 
-/** Build the immutable profile consumed by the DSH pi-ai adapter. */
+/** Build the pi-ai profile with the model-error index required by DSH 0.1.7-rc.1. */
 export function createOpenAICodexProfile(
   provider: Provider,
   fastMode?: FastModeRegistry,
   proxyManager?: OpenAICodexProxyManager,
   resolveProxyUrl?: () => string | undefined,
   contextWindowOverrides?: Readonly<Record<string, number>> | undefined,
-): ResolvedPiAiProviderProfile {
+  backendRequests?: OpenAICodexBackendRequests,
+  wrapProvider?: (provider: Provider) => Provider,
+  preflight?: OpenAICodexPreflightActivity,
+  retryPolicy: ResolvedRetryPolicy = resolveRetryPolicy(undefined, 'dsh-codex-connect retryPolicy'),
+  reasoningEffort?: OpenAICodexReasoningEffort,
+): ResolvedPiAiProviderProfile & {
+  piProvider: Provider
+  requestImageBudgetCount: number
+  maxImageBytes: number
+} {
   const effectiveProvider = contextWindowOverrides === undefined
     ? provider
     : withOpenAICodexContextWindowOverrides(provider, contextWindowOverrides)
-  return {
+  const profile = {
     provider: OPENAI_CODEX_PROVIDER,
     displayName: 'OpenAI Codex',
     transport: OPENAI_CODEX_TRANSPORT,
-    streamIdleTimeoutMs: OPENAI_CODEX_STREAM_IDLE_TIMEOUT_MS,
+    streamIdleTimeoutMs: preflight?.hostIdleTimeoutMs ?? OPENAI_CODEX_STREAM_IDLE_TIMEOUT_MS,
     maxRequestImageBytes: OPENAI_CODEX_MAX_REQUEST_IMAGE_BYTES,
+    requestImageBudgetCount: OPENAI_CODEX_REQUEST_IMAGE_BUDGET_COUNT,
     requestImagePixelBudget: OPENAI_CODEX_REQUEST_IMAGE_PIXEL_BUDGET,
     requestImageMaxBytes: OPENAI_CODEX_REQUEST_IMAGE_MAX_BYTES,
-    retryPolicy: resolveRetryPolicy(undefined, 'dsh-codex-connect retryPolicy'),
+    maxImageBytes: OPENAI_CODEX_REQUEST_IMAGE_MAX_BYTES,
+    retryPolicy,
+    ...(reasoningEffort === undefined ? {} : { reasoning: reasoningEffort }),
     configuredMaxTokens: new Map(),
-    piProvider: requestProvider(effectiveProvider, fastMode, proxyManager, resolveProxyUrl),
+    modelErrors: new Map<string, string>(),
+    piProvider: requestProvider(effectiveProvider, fastMode, proxyManager, resolveProxyUrl, backendRequests, wrapProvider, preflight),
   }
+  return profile
 }
 
 /**
@@ -210,6 +220,27 @@ export function assertOpenAICodexContextWindowOverrides(
  * resolution, streaming, reasoning metadata, and compaction behavior; this
  * plugin supplies its provider-native OAuth token for each request.
  */
+/** Add stable selection handles next to request images without mutating durable messages. */
+export function withOpenAICodexImageSelectionHandles(options: GenerateOptions): GenerateOptions {
+  let changed = false
+  const messages = options.messages.map(message => {
+    let imageIndex = 0
+    let contentChanged = false
+    const content: ContentBlock[] = []
+    for (const block of message.content) {
+      content.push(block)
+      if (block.type !== 'image') continue
+      imageIndex += 1
+      content.push({ type: 'text', text: imageSelectionHandleText(imageIndex, block.attachment) })
+      contentChanged = true
+    }
+    if (!contentChanged) return message
+    changed = true
+    return { ...message, content }
+  })
+  return changed ? { ...options, messages } : options
+}
+
 export function createOpenAICodexAdapter(
   credentials: OpenAICodexCredentialStore,
   resolveAttachments: () => AttachmentStore | undefined,
@@ -218,14 +249,28 @@ export function createOpenAICodexAdapter(
   proxyManager?: OpenAICodexProxyManager,
   resolveProxyUrl?: () => string | undefined,
   contextWindowOverrides?: () => Readonly<Record<string, number>> | undefined,
+  _removedReserveSlot?: unknown, // Inert ABI slot; preserves following lifecycle/governor arguments.
+  nativeCompactionEnabled?: () => boolean,
+  backendRequests?: OpenAICodexBackendRequests,
+  taskDispatch?: OpenAICodexTaskDispatch,
+  imageEditingEnabled?: () => boolean,
+  preflightActivity?: OpenAICodexPreflightConfig,
+  retryPolicyConfig?: RetryPolicyConfig,
+  resolveReasoningEffort?: () => OpenAICodexReasoningEffort | undefined,
 ): PiAiAdapter {
-  const provider = withOpenAICodexAstra(openaiCodexProvider())
+  if (retryPolicyConfig === null) throw new TypeError('dsh-codex-connect retryPolicy must be an object or omitted')
+  const retryPolicy = resolveRetryPolicy(retryPolicyConfig, 'dsh-codex-connect retryPolicy')
+  const preflight = preflightActivity === undefined ? undefined : new OpenAICodexPreflightActivity(preflightActivity)
+  const provider = withOpenAICodexModels(openaiCodexProvider(), 'bundled-static')
   let profiles: Map<string, ResolvedPiAiProviderProfile> | undefined
   let previousOverrides: Readonly<Record<string, number>> | undefined
+  let previousReasoningEffort: OpenAICodexReasoningEffort | undefined
   const currentProfiles = (): Map<string, ResolvedPiAiProviderProfile> => {
     const overrides = contextWindowOverrides?.()
-    if (profiles === undefined || !deepEqualJson(previousOverrides, overrides)) {
-      const profile = createOpenAICodexProfile(provider, fastMode, proxyManager, resolveProxyUrl, overrides)
+    const reasoningEffort = resolveReasoningEffort?.()
+    if (profiles === undefined || previousReasoningEffort !== reasoningEffort || !deepEqualJson(previousOverrides, overrides)) {
+      const profile = createOpenAICodexProfile(provider, fastMode, proxyManager, resolveProxyUrl, overrides, backendRequests, taskDispatch?.wrapProvider, preflight, retryPolicy, reasoningEffort)
+      previousReasoningEffort = reasoningEffort
       previousOverrides = overrides === undefined ? undefined : { ...overrides }
       // PiAiAdapter keys snapshots by map identity; captured calls keep the old map.
       profiles = new Map([[OPENAI_CODEX_PROVIDER, profile]])
@@ -233,8 +278,55 @@ export function createOpenAICodexAdapter(
     return profiles
   }
   class OpenAICodexAdapter extends PiAiAdapter {
+    private streamPrepared(
+      stream: (options: GenerateOptions) => AsyncIterable<StreamChunk>,
+      options: GenerateOptions,
+    ): AsyncIterable<StreamChunk> {
+      rejectRetiredReserve(options.provider, options.model)
+      const dispatch = (request: GenerateOptions) => {
+        const projected = imageEditingEnabled?.() === true ? withOpenAICodexImageSelectionHandles(request) : request
+        const observed = (nextOptions: GenerateOptions) => streamWithCodexRequestDiagnostics(next => {
+          const native = (request: GenerateOptions) => streamWithNativeCompactionScope(stream, request, nativeCompactionEnabled?.() === true)
+          return preflight === undefined ? native(next) : preflight.stream(native, next)
+        }, nextOptions)
+        return backendRequests?.metrics?.stream(observed, projected) ?? observed(projected)
+      }
+      const execute = (request: GenerateOptions) => taskDispatch?.stream(request, dispatch) ?? dispatch(request)
+      return fastMode instanceof ConversationSpeedRegistry
+        ? streamWithSpeedRequestScope(execute, options, () => {
+          const captured = fastMode.captureSpeed(options.sessionId)
+          // Auxiliary compaction/title calls do not inherit a paid conversation choice.
+          return options.purpose !== undefined && captured.mode === 'ultrafast' ? { mode: 'standard' } : captured
+        })
+        : execute(options)
+    }
+
+    override async resolveModel(providerId: string, model: string, signal?: AbortSignal) {
+      rejectRetiredReserve(providerId, model)
+      return super.resolveModel(providerId, model, signal)
+    }
+
+    override async prepareCall(providerId: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
+      rejectRetiredReserve(providerId, model)
+      const prepared = await super.prepareCall(providerId, model, signal)
+      return {
+        model: prepared.model,
+        stream: options => this.streamPrepared(prepared.stream, options),
+      }
+    }
+
+    override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+      return this.streamPrepared(next => super.stream(next), options)
+    }
+
     override async listModels(providerId: string) {
-      const catalog = await super.listModels(providerId)
+      // Codex advertises a static catalog even while signed out. alpha.3's
+      // generic Host listing resolves credentials; only request dispatch may
+      // capture/refresh our account. Project our current provider metadata here.
+      const provider = currentProfiles().get(providerId)?.piProvider
+      if (provider === undefined) return super.listModels(providerId)
+      const catalog = provider.getModels().filter(model => model.id !== 'gpt-reserve')
+        .map(model => ({ provider: providerId, id: model.id, name: model.name, inputModalities: [...model.input] }))
       const configured = visibleModelIds?.()
       if (configured === undefined) return catalog
       const visible = new Set(configured)
@@ -245,14 +337,14 @@ export function createOpenAICodexAdapter(
     profiles: currentProfiles,
     resolveApiKey: async () => {
       const operation = async () => {
-        const requestCredentials = await credentials.captureActiveAccount()
-        const requestModels: MutableModels = createModels({ credentials: requestCredentials })
-        requestModels.setProvider(provider)
-        return (await requestModels.getAuth(OPENAI_CODEX_PROVIDER))?.auth.apiKey
+        const auth = await readOpenAICodexRequestAuth(credentials)
+        recordSpeedRequestAccount(auth.accountId)
+        return auth.access
       }
       return proxyManager?.run(resolveProxyUrl?.(), operation) ?? operation()
     },
-    auth: { credentials, authContext: defaultProviderAuthContext() },
+    // Host-side auth accepts only the explicit bearer token resolved above.
+    auth: { credentials: new InMemoryCredentialStore(), authContext: defaultProviderAuthContext() },
     resolveAttachments,
   })
 }

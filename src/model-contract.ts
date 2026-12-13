@@ -4,10 +4,37 @@
 export const OPENAI_CODEX_MODEL_CATALOG_PATH = '/plugins/dsh-codex-connect/models'
 
 /** Versioned official-client override policy, not a measured endpoint capacity. */
-export const OPENAI_CODEX_CONTEXT_LIMIT_SOURCE = 'https://github.com/openai/codex/blob/a97cf1b72eaad05aa49847bc81d09ceac9327754/codex-rs/models-manager/models.json'
+export const OPENAI_CODEX_CONTEXT_LIMIT_SOURCE = 'https://github.com/openai/codex/blob/39598ed17885970828acd42a6370131ed0190a98/codex-rs/models-manager/models.json'
+
+/** Sol61 provenance refresh; the immutable catalog's default/override limits are unchanged. */
+export const OPENAI_CODEX_SOL61_CONTEXT_LIMIT_SOURCE = 'https://github.com/openai/codex/blob/d63a9b8344cfe58bc78bbe319b560378fc8756ef/codex-rs/models-manager/models.json'
+
+/** Terra61 default and override policy from the official Codex client, not API limits. */
+export const OPENAI_CODEX_TERRA61_CONTEXT_LIMIT_SOURCE = 'https://github.com/openai/codex/blob/e8e6a922c0008bc08bacc69dd2ce9b6c3c12944c/codex-rs/models-manager/models.json'
+
+/** GPT-6.2 defaults and override policy from the official Codex client, not API limits. */
+export const OPENAI_CODEX_GPT62_CONTEXT_LIMIT_SOURCE = 'https://github.com/openai/codex/blob/6c0cee502d215e5df2dd9a303cf2e252229c9e12/codex-rs/models-manager/models.json'
+
+/** GPT-6.3-Astra client context policy, not an endpoint capacity guarantee. */
+export const OPENAI_CODEX_ASTRA63_CONTEXT_LIMIT_SOURCE = 'https://github.com/openai/codex/blob/1e1d715641cf0f54eb2b7cc6402b5e4d6fc9027f/codex-rs/models-manager/models.json'
+
+/** Preserve historical provenance for existing models. */
+export function openAICodexContextLimitSource(id: string): string {
+  if (id === 'gpt-6.3-astra') return OPENAI_CODEX_ASTRA63_CONTEXT_LIMIT_SOURCE
+  if (id === 'gpt-6.2-astra' || id === 'gpt-6.2-sol') return OPENAI_CODEX_GPT62_CONTEXT_LIMIT_SOURCE
+  if (id === 'gpt-6.1-terra') return OPENAI_CODEX_TERRA61_CONTEXT_LIMIT_SOURCE
+  return id === 'gpt-6.1-sol' ? OPENAI_CODEX_SOL61_CONTEXT_LIMIT_SOURCE : OPENAI_CODEX_CONTEXT_LIMIT_SOURCE
+}
 
 const CONFIGURATION_LIMITS: Readonly<Record<string, number>> = Object.freeze({
+  'gpt-6.3-astra': 872_000,
+  'gpt-6.2-astra': 872_000,
+  'gpt-6.2-sol': 872_000,
+  'gpt-6.1-sol': 872_000,
+  'gpt-6.1-terra': 872_000,
   'gpt-6-astra': 872_000,
+  'gpt-6-sol': 872_000,
+  'gpt-6-luna': 872_000,
   'gpt-5.6-sol': 872_000,
   'gpt-5.6-terra': 872_000,
   'gpt-5.6-luna': 872_000,
@@ -36,11 +63,13 @@ export function isValidOpenAICodexContextBudget(value: number, maximum: number):
 export interface OpenAICodexModelCatalogEntry {
   id: string
   name: string
-  /** Unmodified provider-catalog default, even when an override is active. */
+  /** Effective base default before user overrides; a known bundled Sol61 snapshot is calibrated. */
   contextWindow: number
   /** Local configuration ceiling; account/route capacity can differ. */
   maxContextWindow: number
   contextLimitSource: 'codex-catalog' | 'catalog-default'
+  /** Actual Host-advertised choices; absent for models without reasoning support. */
+  reasoning?: { efforts: { id: string; name: string }[]; defaultEffort?: string }
 }
 
 /** Validate the model catalog before it enters React state. */
@@ -61,8 +90,30 @@ export function decodeOpenAICodexModelCatalog(value: unknown): OpenAICodexModelC
       || !isValidOpenAICodexContextBudget(maxContextWindow, Number.MAX_SAFE_INTEGER)
       || !isValidOpenAICodexContextBudget(contextWindow, maxContextWindow)
       || (contextLimitSource !== 'codex-catalog' && contextLimitSource !== 'catalog-default')) return undefined
+    const reasoning = decodeReasoning(record['reasoning'])
+    if (record['reasoning'] !== undefined && reasoning === undefined) return undefined
     ids.add(id)
-    catalog.push({ id, name, contextWindow, maxContextWindow, contextLimitSource })
+    catalog.push({ id, name, contextWindow, maxContextWindow, contextLimitSource, ...(reasoning === undefined ? {} : { reasoning }) })
   }
   return catalog
+}
+
+function decodeReasoning(value: unknown): OpenAICodexModelCatalogEntry['reasoning'] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const choices = record['efforts']
+  if (!Array.isArray(choices) || choices.length === 0 || choices.length > 64) return undefined
+  const efforts: { id: string; name: string }[] = []
+  const ids = new Set<string>()
+  for (const choice of choices) {
+    if (typeof choice !== 'object' || choice === null || Array.isArray(choice)) return undefined
+    const item = choice as Record<string, unknown>
+    if (typeof item['id'] !== 'string' || item['id'].length === 0 || item['id'].length > 128 || ids.has(item['id'])
+      || typeof item['name'] !== 'string' || item['name'].length === 0 || item['name'].length > 256) return undefined
+    ids.add(item['id'])
+    efforts.push({ id: item['id'], name: item['name'] })
+  }
+  const defaultEffort = record['defaultEffort']
+  if (defaultEffort !== undefined && (typeof defaultEffort !== 'string' || !ids.has(defaultEffort))) return undefined
+  return { efforts, ...(defaultEffort === undefined ? {} : { defaultEffort }) }
 }

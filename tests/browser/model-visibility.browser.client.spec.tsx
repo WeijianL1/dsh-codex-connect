@@ -1,11 +1,11 @@
 import { createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import type { SettingsScope, SettingsScopeSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
+import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { modelCatalogFixture } from '../model-catalog-fixture.ts'
 import { OpenAICodexConfiguration } from '../../src/client/OpenAICodexConfiguration.tsx'
-import { en } from '../../src/client/locales.ts'
+import { en, zh } from '../../src/client/locales.ts'
 import { OPENAI_CODEX_MODEL_CATALOG_PATH } from '../../src/model-contract.ts'
 import {
   OPENAI_CODEX_PROXY_DETECT_PATH,
@@ -22,10 +22,10 @@ function t(key: keyof typeof en, params: Record<string, unknown> = {}): string {
 }
 
 function settingsScopeFixture(initial: Partial<OpenAICodexSettingsConfig> = {}, writable = true): {
-  scope: SettingsScope<OpenAICodexSettingsConfig>
+  scope: ConfigForm<OpenAICodexSettingsConfig>
   mutate: ReturnType<typeof vi.fn>
 } {
-  let snapshot: SettingsScopeSnapshot<OpenAICodexSettingsConfig> = {
+  let snapshot: ConfigFormSnapshot<OpenAICodexSettingsConfig> = {
     status: 'ready',
     value: { ...DEFAULT_OPENAI_CODEX_SETTINGS, ...initial },
     base: { ...DEFAULT_OPENAI_CODEX_SETTINGS, ...initial },
@@ -35,7 +35,7 @@ function settingsScopeFixture(initial: Partial<OpenAICodexSettingsConfig> = {}, 
     mode: 'host',
   }
   const listeners = new Set<() => void>()
-  const mutate = vi.fn<SettingsScope<OpenAICodexSettingsConfig>['mutate']>(async (ops, revision) => {
+  const mutate = vi.fn<ConfigForm<OpenAICodexSettingsConfig>['mutate']>(async (ops, revision) => {
     if (revision !== snapshot.revision) throw new Error('stale revision')
     const current = snapshot.value
     if (current === undefined) throw new Error('settings unavailable')
@@ -43,6 +43,7 @@ function settingsScopeFixture(initial: Partial<OpenAICodexSettingsConfig> = {}, 
     for (const op of ops) Object.assign(next, { [op.path[0]!]: op.op === 'set' ? op.value : undefined })
     snapshot = { ...snapshot, value: resolveOpenAICodexSettings(next), revision: (snapshot.revision ?? 0) + 1 }
     for (const listener of listeners) listener()
+    return true
   })
   return {
     mutate,
@@ -54,7 +55,7 @@ function settingsScopeFixture(initial: Partial<OpenAICodexSettingsConfig> = {}, 
       },
       set: vi.fn(async () => { throw new Error('Use an atomic mutation') }),
       mutate,
-      unset: vi.fn(async () => undefined),
+      unset: vi.fn(async () => true),
     },
   }
 }
@@ -78,6 +79,88 @@ afterEach(() => {
 })
 
 describe('Codex model visibility in Chromium', () => {
+  it.each([['en', 390, en], ['zh', 390, zh], ['en', 960, en], ['zh', 960, zh]] as const)('saves independent speed defaults and a legacy reset in %s at %i pixels', async (_language, width, copy) => {
+    await page.viewport(width, 844)
+    host.style.width = '100%'
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(modelCatalogFixture([{ id: 'gpt-6.1-sol', name: 'GPT Sol' }]))))
+    const { scope, mutate } = settingsScopeFixture({ enableNewSessionFastMode: true })
+    root.render(createElement(OpenAICodexConfiguration, { scope, t: key => copy[key], activeModule: 'capabilities' }))
+    const top = page.getByRole('combobox', { name: copy.newSessionSpeedMode, exact: true })
+    const child = page.getByRole('combobox', { name: copy.newSubagentSpeedMode, exact: true })
+    await expect.element(top).toHaveValue('')
+    await expect.element(child).toHaveValue('')
+    await top.selectOptions('ultrafast')
+    await child.selectOptions('standard')
+    await expect.element(page.getByRole('checkbox', { name: copy.enableNewSessionFastMode })).toBeDisabled()
+    await expect.element(page.getByText(copy.ultrafastDisclosure, { exact: true })).toBeVisible()
+    await page.getByRole('button', { name: copy.save, exact: true }).click()
+    await expect.element(page.getByText(copy.settingsSaved, { exact: true })).toBeVisible()
+    expect(mutate).toHaveBeenLastCalledWith([
+      { op: 'set', path: ['newSessionSpeedMode'], value: 'ultrafast' },
+      { op: 'set', path: ['newSubagentSpeedMode'], value: 'standard' },
+    ], 0)
+    expect(host.scrollWidth).toBeLessThanOrEqual(host.clientWidth)
+    await top.selectOptions('')
+    await page.getByRole('button', { name: copy.save, exact: true }).click()
+    await expect.element(page.getByText(copy.settingsSaved, { exact: true })).toBeVisible()
+    expect(mutate).toHaveBeenLastCalledWith([{ op: 'set', path: ['newSessionSpeedMode'], value: null }], 1)
+    await expect.element(page.getByRole('checkbox', { name: copy.enableNewSessionFastMode })).toBeEnabled()
+    expect(scope.getSnapshot().value).toMatchObject({ newSessionSpeedMode: undefined, newSubagentSpeedMode: 'standard', enableNewSessionFastMode: true })
+  })
+
+  it.each([['en', 390, en], ['zh', 390, zh], ['en', 960, en], ['zh', 960, zh]] as const)('keeps the native-context opt-in at peer level in %s at %i pixels without a second confirmation', async (_language, width, copy) => {
+    await page.viewport(width, 844)
+    host.style.width = '100%'
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(modelCatalogFixture([{ id: 'gpt-5.6-luna', name: 'GPT-5.6 Luna' }]))))
+    const { scope, mutate } = settingsScopeFixture()
+    root.render(createElement(OpenAICodexConfiguration, { scope, t: key => copy[key], activeModule: 'capabilities' }))
+    const native = page.getByRole('checkbox', { name: copy.enableNativeCompaction, exact: true })
+    await expect.element(native).not.toBeChecked()
+    await expect.element(page.getByText(copy.nativeCompactionConsent, { exact: true })).toBeVisible()
+    await native.click()
+    await expect.element(page.getByText(copy.nativeCompactionPending, { exact: true })).toBeVisible()
+    expect(scope.getSnapshot().value?.enableNativeCompaction).toBe(false)
+    expect(mutate).not.toHaveBeenCalled()
+    expect(document.querySelector('dialog[open]')).toBeNull()
+    await page.getByRole('button', { name: copy.save, exact: true }).click()
+    await expect.element(page.getByText(copy.nativeCompactionSavedOn, { exact: true })).toBeVisible()
+    expect(mutate).toHaveBeenCalledExactlyOnceWith([{ op: 'set', path: ['enableNativeCompaction'], value: true }], 0)
+    expect(scope.getSnapshot().value).toEqual({ ...DEFAULT_OPENAI_CODEX_SETTINGS, enableNativeCompaction: true })
+    await page.getByText(copy.nativeCompactionDetails, { exact: true }).click()
+    await expect.element(page.getByText(copy.nativeCompactionDisableHelp, { exact: true })).toBeVisible()
+    const group = page.getByRole('group', { name: copy.enableNativeCompaction, exact: true }).element()
+    const groupStyle = getComputedStyle(group)
+    for (const side of ['Top', 'Right', 'Bottom', 'Left'] as const) {
+      expect(groupStyle[`border${side}Width`]).toBe('0px')
+      expect(groupStyle[`padding${side}`]).toBe('0px')
+    }
+    expect(groupStyle.borderRadius).toBe('0px')
+    const nativeLabel = native.element().closest('label')!
+    const nativeTitle = page.getByText(copy.enableNativeCompaction, { exact: true }).element()
+    for (const name of [copy.enableImageTool]) {
+      const peer = page.getByRole('checkbox', { name }).element()
+      const peerLabel = peer.closest('label')!
+      const peerTitle = peerLabel.querySelector('span > span')!
+      expect(Math.abs(native.element().getBoundingClientRect().left - peer.getBoundingClientRect().left)).toBeLessThan(1)
+      expect(Math.abs(nativeTitle.getBoundingClientRect().left - peerTitle.getBoundingClientRect().left)).toBeLessThan(1)
+      expect(getComputedStyle(nativeLabel).gap).toBe(getComputedStyle(peerLabel).gap)
+      expect(getComputedStyle(nativeTitle).fontSize).toBe(getComputedStyle(peerTitle).fontSize)
+      expect(getComputedStyle(nativeTitle).fontWeight).toBe(getComputedStyle(peerTitle).fontWeight)
+    }
+    const nativeDetails = page.getByText(copy.nativeCompactionDetails, { exact: true }).element()
+    const peerDetails = page.getByText(copy.autoReviewDetails, { exact: true }).element()
+    expect(Math.abs(nativeDetails.getBoundingClientRect().left - peerDetails.getBoundingClientRect().left)).toBeLessThan(1)
+    expect(group.scrollWidth).toBeLessThanOrEqual(group.clientWidth)
+    expect(host.scrollWidth).toBeLessThanOrEqual(host.clientWidth)
+    await native.click()
+    await page.getByRole('button', { name: copy.discard, exact: true }).click()
+    await expect.element(native).toBeChecked()
+    await native.click()
+    await page.getByRole('button', { name: copy.save, exact: true }).click()
+    await expect.element(page.getByText(copy.nativeCompactionSavedOff, { exact: true })).toBeVisible()
+    expect(scope.getSnapshot().value).toEqual(DEFAULT_OPENAI_CODEX_SETTINGS)
+  })
+
   it('keeps staged changes and actions while switching settings modules', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json(modelCatalogFixture([{ id: 'gpt-5.6-sol', name: 'GPT-5.6 Sol' }]))))
     const { scope, mutate } = settingsScopeFixture()
@@ -216,10 +299,23 @@ describe('Codex model visibility in Chromium', () => {
     await expect.element(page.getByRole('dialog', { name: en.autoReviewConfirmTitle, exact: true })).not.toBeInTheDocument()
   })
 
+  it('keeps an old Reserve flag inert and offers no Reserve switch in Chromium', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(modelCatalogFixture([{ id: 'gpt-5.6-luna', name: 'GPT-5.6 Luna' }]))))
+    const { scope, mutate } = settingsScopeFixture({ ...DEFAULT_OPENAI_CODEX_SETTINGS, enableReserveFallback: true })
+    root.render(createElement(OpenAICodexConfiguration, { scope, t }))
+    await page.getByRole('tab', { name: en.capabilitiesModule, exact: true }).click()
+    await expect.element(page.getByRole('checkbox', { name: /Automatic Luna Reserve/u })).not.toBeInTheDocument()
+    await expect.element(page.getByText(en.retiredReserveNotice, { exact: true })).toBeVisible()
+    expect(mutate).not.toHaveBeenCalled()
+  })
+
   it('shows the full catalog, saves a subset, and stays inside a narrow viewport', async () => {
     const models = [
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol' },
+      { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra' },
       { id: 'gpt-5.6-luna', name: 'GPT-5.6 Luna' },
-      { id: 'gpt-5.6-sol', name: 'GPT-5.6 Sol' },
+      { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol' },
+      { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra' },
       { id: 'gpt-5.6-terra', name: 'GPT-5.6 Terra' },
     ]
     const fetchMock = vi.fn(async (input: RequestInfo | URL): Promise<Response> => {
@@ -230,12 +326,12 @@ describe('Codex model visibility in Chromium', () => {
     vi.stubGlobal('fetch', fetchMock)
     root.render(createElement(OpenAICodexConfiguration, { scope, t }))
 
-    const sol = page.getByRole('checkbox', { name: /GPT-5\.6 Sol/u })
-    await vi.waitFor(() => { expect(sol.element()).toBeInstanceOf(HTMLInputElement) })
-    await sol.click()
+    const terra = page.getByRole('checkbox', { name: /GPT-6\.1 Terra/u })
+    await vi.waitFor(() => { expect(terra.element()).toBeInstanceOf(HTMLInputElement) })
+    await terra.click()
     await page.getByRole('button', { name: en.save }).click()
     await vi.waitFor(() => {
-      expect(mutate).toHaveBeenCalledWith(expect.arrayContaining([{ op: 'set', path: ['models'], value: ['gpt-5.6-luna', 'gpt-5.6-terra'] }]), expect.any(Number))
+      expect(mutate).toHaveBeenCalledWith(expect.arrayContaining([{ op: 'set', path: ['models'], value: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-5.6-luna', 'gpt-6.1-sol', 'gpt-5.6-terra'] }]), expect.any(Number))
     })
 
     await page.viewport(360, 800)

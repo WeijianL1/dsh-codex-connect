@@ -3,21 +3,18 @@
 
 import { spawn } from 'node:child_process'
 import { realpathSync } from 'node:fs'
+import { basename, isAbsolute } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import type { AuthEvent, AuthPrompt } from '@earendil-works/pi-ai'
-import {
-  diagnoseOpenAICodex,
-  loginOpenAICodex,
-  logoutOpenAICodex,
-  migrateOpenAICodexSearchHistory,
-  openAICodexAuthPath,
-  openAICodexAuthStatus,
-} from './index.ts'
-import { CODEX_CONNECT_VERSION } from './doctor.ts'
+import { CODEX_CONNECT_VERSION, diagnoseOpenAICodex } from './doctor.ts'
+import { loginOpenAICodex, logoutOpenAICodex, openAICodexAuthStatus } from './auth.ts'
+import { migrateOpenAICodexSearchHistory } from './history-migration.ts'
+import { openAICodexAuthPath } from './store.ts'
 import { normalizeTrustedOrigin, OpenAICodexTrustedOriginsStore } from './trusted-origins.ts'
 import { runCapabilityCommand } from './capability-cli.ts'
 import { runAutoReviewProbeCommand } from './auto-review-cli.ts'
+import { runRequestMetricsCommand } from './request-metrics-cli.ts'
 import { publicAuthError as safeMessage } from './auth-error.ts'
 
 type Action = 'doctor' | 'login' | 'logout' | 'migrate-history' | 'status' | 'trust-origin' | 'trusted-origins' | 'untrust-origin'
@@ -91,14 +88,18 @@ async function answerPrompt(
 function printHelp(): void {
   process.stdout.write([
     'Usage: dsh-codex-connect <doctor|login|logout|status> [--device-code|--json]',
+    '       dsh-codex-connect doctor [--install-anchor <absolute-dsh-package.json>] [--json]',
     '       dsh-codex-connect migrate-history [--apply --confirm-stopped] [--root <path>] [--json]',
     '       dsh-codex-connect trust-origin <origin>',
     '       dsh-codex-connect trusted-origins [--json]',
     '       dsh-codex-connect untrust-origin <origin>',
     '       dsh-codex-connect capabilities [--model <catalog-id>] [--probe] [--proxy <http(s)-origin>] [--timeout-ms <1..60000>] [--json]',
     '       dsh-codex-connect auto-review-probe [--proxy <http(s)-origin>] [--timeout-ms <1..60000>] [--json]',
+    '       dsh-codex-connect metrics --file <journal.jsonl> [--file <journal.jsonl>] [--session <DSH-session-id>] [--json]',
     '',
-    '  doctor         inspect secret-free runtime and OAuth file metadata',
+    '  doctor         inspect secret-free local package and OAuth file metadata, without observing a running Host',
+    '  --install-anchor selects explicit DSH installation metadata; it does not prove that Host is running',
+    '  For a read-only invocation, run the installed bin directly with Node; package-manager wrappers may reconcile dependencies.',
     '  auto-review-probe test the hidden approval reviewer with one synthetic no-op',
     '  login          sign in with a separate ChatGPT OAuth session',
     '  logout         remove the dsh credential without changing ~/.codex',
@@ -118,7 +119,8 @@ function doctorExitCode(report: DiagnosticReport): number {
     || report.credentialFile.state === 'not-a-regular-file'
     || report.credentialFile.state === 'unreadable-metadata'
   const compatibilityFailure = report.compatibility !== undefined && report.compatibility.status !== 'compatible'
-  return credentialFailure || compatibilityFailure ? 1 : 0
+  const identityFailure = report.identity !== undefined && report.identity.pluginVersionState !== 'match'
+  return credentialFailure || compatibilityFailure || identityFailure ? 1 : 0
 }
 
 /** Project the diagnostic report without its absolute credential pathname. */
@@ -137,6 +139,7 @@ function doctorJson(report: DiagnosticReport): Record<string, unknown> {
     hints: report.hints,
   }
   if (report.compatibility !== undefined) result.compatibility = report.compatibility
+  if (report.identity !== undefined) result.identity = report.identity
   return result
 }
 
@@ -153,6 +156,7 @@ export async function run(argv: readonly string[]): Promise<number> {
   const [rawAction, ...flags] = argv
   if (rawAction === 'capabilities') return runCapabilityCommand(flags)
   if (rawAction === 'auto-review-probe') return runAutoReviewProbeCommand(flags)
+  if (rawAction === 'metrics') return runRequestMetricsCommand(flags)
   const actions: readonly Action[] = ['doctor', 'login', 'logout', 'migrate-history', 'status', 'trust-origin', 'trusted-origins', 'untrust-origin']
   if (!actions.includes(rawAction as Action)) {
     process.stderr.write(`dsh-codex-connect: expected doctor, login, logout, migrate-history, status, trust-origin, trusted-origins, or untrust-origin; got ${JSON.stringify(rawAction)}\n`)
@@ -164,10 +168,25 @@ export async function run(argv: readonly string[]): Promise<number> {
   const deviceCode = optionFlags.includes('--device-code')
   const jsonOutput = optionFlags.includes('--json')
   let migrationRoot: string | undefined
+  let installAnchor: string | undefined
   let migrationApply = false
   let migrationConfirmStopped = false
   const unknown: string[] = []
-  if (action === 'migrate-history') {
+  if (action === 'doctor') {
+    for (let index = 0; index < optionFlags.length; index += 1) {
+      const flag = optionFlags[index]
+      if (flag === '--json') continue
+      if (flag === '--install-anchor' && installAnchor === undefined) {
+        const value = optionFlags[index + 1]
+        if (value !== undefined && isAbsolute(value) && basename(value) === 'package.json') {
+          installAnchor = value
+          index += 1
+          continue
+        }
+      }
+      unknown.push(flag ?? '')
+    }
+  } else if (action === 'migrate-history') {
     for (let index = 0; index < optionFlags.length; index += 1) {
       const flag = optionFlags[index]
       if (flag === '--apply') {
@@ -196,19 +215,24 @@ export async function run(argv: readonly string[]): Promise<number> {
     || (jsonOutput && (action === 'login' || action === 'logout' || deviceCode))
     || (action === 'migrate-history' && (migrationConfirmStopped && !migrationApply || migrationApply && !migrationConfirmStopped))
     || ((action === 'trust-origin' || action === 'untrust-origin') && (originArgument === undefined || optionFlags.length !== 0))) {
-    process.stderr.write(`dsh-codex-connect: invalid options for ${action}: ${flags.join(' ')}\n`)
+    process.stderr.write(`dsh-codex-connect: invalid options for ${action}\n`)
     return 1
   }
   try {
     switch (action) {
       case 'doctor': {
-        const report = await diagnoseOpenAICodex()
+        const report = await diagnoseOpenAICodex(installAnchor === undefined
+          ? undefined : { compatibilityOptions: { installAnchor } })
         if (jsonOutput) {
           printJson(doctorJson(report))
           return doctorExitCode(report)
         }
         process.stdout.write([
           `Codex Connect ${report.version} on ${report.node}`,
+          ...report.identity === undefined ? [] : [
+            `Diagnostic scope: ${report.identity.scope}; loaded CLI plugin ${report.identity.loadedPluginVersion}; installed package ${report.identity.installedPluginVersion ?? 'unknown'} (${report.identity.pluginVersionState})`,
+            'Running Host and browser client: not observed by this standalone command',
+          ],
           `OAuth file metadata: ${report.credentialFile.state} (${report.credentialFile.path})`,
           ...(report.compatibility === undefined ? [] : [
             `Compatibility: ${report.compatibility.status} (Node ${report.compatibility.node.installed ?? 'unknown'}; DSH API ${report.compatibility.packages['@deepseek-ai/dsh-llm'].installed ?? 'unknown'}; pi-ai ${report.compatibility.packages['@earendil-works/pi-ai'].installed ?? 'unknown'})`,

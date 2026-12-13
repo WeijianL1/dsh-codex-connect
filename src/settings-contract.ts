@@ -1,10 +1,31 @@
 /** Node-free settings contract shared by the Host plugin and browser card. */
 
+import { parseOpenAICodexSpeedDefault } from './speed-mode-contract.ts'
+import type { OpenAICodexSpeedMode } from './speed-mode-contract.ts'
+import { OPENAI_CODEX_REASONING_EFFORTS, parseOpenAICodexReasoningEffort } from './reasoning-contract.ts'
+import type { OpenAICodexReasoningEffort } from './reasoning-contract.ts'
+
 /** Stable Harness settings namespace owned by this plugin. */
 export const OPENAI_CODEX_SETTINGS_NAMESPACE = 'llm-openai-codex'
 
 /** Suggested local HTTP proxy shown by the settings UI; it is never enabled by default. */
 export const DEFAULT_OPENAI_CODEX_PROXY_URL = 'http://127.0.0.1:7890'
+
+/** Empty profile setting, which makes image requests use the default route hint. */
+export const DEFAULT_OPENAI_CODEX_IMAGE_MODEL_HINT = ''
+
+/** Validate an optional bounded ASCII image route model hint. */
+export function isValidOpenAICodexImageModelHint(value: unknown): value is string {
+  return typeof value === 'string' && (value === '' || /^(?=.{1,128}$)[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(value))
+}
+
+/** Parse an image route model hint without exposing malformed input. */
+export function parseOpenAICodexImageModelHint(value: unknown): string {
+  if (!isValidOpenAICodexImageModelHint(value)) {
+    throw new TypeError('OpenAI Codex imageModelHint must be empty or a bounded ASCII model slug')
+  }
+  return value
+}
 
 /**
  * Normalize the credential-free HTTP proxy URL accepted by Codex Connect.
@@ -80,6 +101,8 @@ export const DEFAULT_OPENAI_CODEX_SEARCH_MAX_OUTPUT_TOKENS = 10_000
 export interface OpenAICodexSettingsConfig {
   /** Model ids advertised in selectors; undefined advertises the full catalog. */
   models: string[] | undefined
+  /** Optional fallback when a request does not specify reasoning effort. */
+  reasoningEffort: OpenAICodexReasoningEffort | undefined
   /** Route Codex Connect requests through the explicitly configured proxy. */
   enableProxy: boolean
   /** Credential-free HTTP(S) proxy origin; inactive while enableProxy is false. */
@@ -92,8 +115,22 @@ export interface OpenAICodexSettingsConfig {
    */
   contextWindowOverrides: Readonly<Record<string, number>> | undefined
   enableSearch: boolean
+  /** @deprecated Inert compatibility field for old Host/browser snapshots; always resolves false. */
+  enableReserveFallback: boolean
+  /** Default Fast Mode for newly started top-level sessions; existing sessions are unchanged. */
+  enableNewSessionFastMode: boolean
+  /** Explicit new top-level default; omission retains the legacy Fast preference. */
+  newSessionSpeedMode: OpenAICodexSpeedMode | undefined
+  /** Independent new-subagent default, with the same legacy omission behavior. */
+  newSubagentSpeedMode: OpenAICodexSpeedMode | undefined
+  /** Independent default for newly started subagent sessions. */
+  enableNewSubagentFastMode: boolean
+  /** Use provider-native Responses V2 compaction when DSH requests compaction. */
+  enableNativeCompaction: boolean
   enableImageTool: boolean
   enableImageGeneration: boolean
+  /** Optional profile-scoped model hint for image generation; empty uses the route default. */
+  imageModelHint: string
   /** Whether this profile accepted the Auto-review data disclosure. */
   autoReviewDisclosureAcknowledged: boolean
   /** Let the hidden Codex reviewer answer eligible DSH approval requests. */
@@ -106,12 +143,20 @@ export interface OpenAICodexSettingsConfig {
 
 export const DEFAULT_OPENAI_CODEX_SETTINGS: Readonly<OpenAICodexSettingsConfig> = Object.freeze({
   models: undefined,
+  reasoningEffort: undefined,
   enableProxy: false,
   proxyUrl: DEFAULT_OPENAI_CODEX_PROXY_URL,
   contextWindowOverrides: undefined,
   enableSearch: false,
+  enableReserveFallback: false,
+  enableNewSessionFastMode: false,
+  newSessionSpeedMode: undefined,
+  newSubagentSpeedMode: undefined,
+  enableNewSubagentFastMode: false,
+  enableNativeCompaction: false,
   enableImageTool: false,
   enableImageGeneration: false,
+  imageModelHint: DEFAULT_OPENAI_CODEX_IMAGE_MODEL_HINT,
   autoReviewDisclosureAcknowledged: false,
   enableAutoReview: false,
   searchModel: DEFAULT_OPENAI_CODEX_SEARCH_MODEL,
@@ -121,7 +166,10 @@ export const DEFAULT_OPENAI_CODEX_SETTINGS: Readonly<OpenAICodexSettingsConfig> 
 })
 
 /** Input settings allow null to disable overrides inherited from a lower settings layer. */
-export interface OpenAICodexSettingsInput extends Partial<Omit<OpenAICodexSettingsConfig, 'contextWindowOverrides'>> {
+export interface OpenAICodexSettingsInput extends Partial<Omit<OpenAICodexSettingsConfig, 'contextWindowOverrides' | 'reasoningEffort' | 'newSessionSpeedMode' | 'newSubagentSpeedMode'>> {
+  reasoningEffort?: OpenAICodexReasoningEffort | null | undefined
+  newSessionSpeedMode?: OpenAICodexSpeedMode | null | undefined
+  newSubagentSpeedMode?: OpenAICodexSpeedMode | null | undefined
   contextWindowOverrides?: Readonly<Record<string, number | null>> | null | undefined
 }
 
@@ -130,10 +178,21 @@ export function resolveOpenAICodexSettings(
   value: OpenAICodexSettingsInput,
 ): OpenAICodexSettingsConfig {
   const resolved = { ...DEFAULT_OPENAI_CODEX_SETTINGS, ...value }
+  if (typeof resolved.enableReserveFallback !== 'boolean') {
+    throw new TypeError('OpenAI Codex enableReserveFallback must be a boolean')
+  }
+  if (typeof resolved.enableNewSessionFastMode !== 'boolean' || typeof resolved.enableNewSubagentFastMode !== 'boolean') {
+    throw new TypeError('OpenAI Codex new-session Fast Mode defaults must be booleans')
+  }
+  if (typeof resolved.enableNativeCompaction !== 'boolean') {
+    throw new TypeError('OpenAI Codex enableNativeCompaction must be a boolean')
+  }
   if (!isValidOpenAICodexProxyUrl(resolved.proxyUrl)) {
     throw new TypeError('OpenAI Codex proxyUrl must be an HTTP(S) origin without credentials or a path')
   }
-  return { ...resolved, contextWindowOverrides: resolveOpenAICodexContextWindowOverrides(resolved.contextWindowOverrides) }
+  parseOpenAICodexImageModelHint(resolved.imageModelHint)
+  return { ...resolved, enableReserveFallback: false, reasoningEffort: parseOpenAICodexReasoningEffort(resolved.reasoningEffort) ?? undefined, newSessionSpeedMode: parseOpenAICodexSpeedDefault(resolved.newSessionSpeedMode) ?? undefined,
+    newSubagentSpeedMode: parseOpenAICodexSpeedDefault(resolved.newSubagentSpeedMode) ?? undefined, contextWindowOverrides: resolveOpenAICodexContextWindowOverrides(resolved.contextWindowOverrides) }
 }
 
 /** Resolve the active proxy without treating a disabled value as a route. */
@@ -151,13 +210,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** Narrow the redacted settings wire payload before it enters React state. */
 export function decodeOpenAICodexSettings(value: unknown): OpenAICodexSettingsConfig | undefined {
   if (!isRecord(value)) return undefined
+  const newSessionSpeedMode = value['newSessionSpeedMode']
+  const newSubagentSpeedMode = value['newSubagentSpeedMode']
+  for (const speed of [newSessionSpeedMode, newSubagentSpeedMode]) {
+    if (speed !== undefined && speed !== null && speed !== 'standard' && speed !== 'fast' && speed !== 'ultrafast') return undefined
+  }
+  const reasoningEffort = value['reasoningEffort']
+  if (reasoningEffort !== undefined && reasoningEffort !== null && (typeof reasoningEffort !== 'string' || !OPENAI_CODEX_REASONING_EFFORTS.some(effort => effort === reasoningEffort))) return undefined
   const models = value['models']
   const enableProxy = value['enableProxy']
   const proxyUrl = value['proxyUrl']
   const contextWindowOverrides = value['contextWindowOverrides']
   const enableSearch = value['enableSearch']
+  const enableReserveFallback = value['enableReserveFallback']
+  const enableNewSessionFastMode = value['enableNewSessionFastMode']
+  const enableNewSubagentFastMode = value['enableNewSubagentFastMode']
+  const enableNativeCompaction = value['enableNativeCompaction']
   const enableImageTool = value['enableImageTool']
   const enableImageGeneration = value['enableImageGeneration']
+  const imageModelHint = value['imageModelHint']
   const autoReviewDisclosureAcknowledged = value['autoReviewDisclosureAcknowledged']
   const enableAutoReview = value['enableAutoReview']
   const searchModel = value['searchModel']
@@ -169,8 +240,13 @@ export function decodeOpenAICodexSettings(value: unknown): OpenAICodexSettingsCo
   if (proxyUrl !== undefined && (typeof proxyUrl !== 'string' || !isValidOpenAICodexProxyUrl(proxyUrl))) return undefined
   if (contextWindowOverrides !== undefined && contextWindowOverrides !== null && !isValidOpenAICodexContextWindowOverrides(contextWindowOverrides)) return undefined
   if (typeof enableSearch !== 'boolean' || typeof enableImageTool !== 'boolean') return undefined
+  if (enableReserveFallback !== undefined && typeof enableReserveFallback !== 'boolean') return undefined
+  if (enableNewSessionFastMode !== undefined && typeof enableNewSessionFastMode !== 'boolean') return undefined
+  if (enableNewSubagentFastMode !== undefined && typeof enableNewSubagentFastMode !== 'boolean') return undefined
+  if (enableNativeCompaction !== undefined && typeof enableNativeCompaction !== 'boolean') return undefined
   // Older Host snapshots predate image generation; absence maps to its safe default.
   if (enableImageGeneration !== undefined && typeof enableImageGeneration !== 'boolean') return undefined
+  if (imageModelHint !== undefined && !isValidOpenAICodexImageModelHint(imageModelHint)) return undefined
   // Older Host snapshots predate the disclosure acknowledgement; absence requires confirmation.
   if (autoReviewDisclosureAcknowledged !== undefined && typeof autoReviewDisclosureAcknowledged !== 'boolean') return undefined
   // Older Host snapshots predate Auto-review; absence maps to its safe default.
@@ -181,13 +257,21 @@ export function decodeOpenAICodexSettings(value: unknown): OpenAICodexSettingsCo
   if (typeof searchMaxOutputTokens !== 'number' || !Number.isInteger(searchMaxOutputTokens) || searchMaxOutputTokens < 1) return undefined
   const overrides = resolveOpenAICodexContextWindowOverrides(contextWindowOverrides)
   return {
+    newSessionSpeedMode: parseOpenAICodexSpeedDefault(newSessionSpeedMode) ?? undefined,
+    newSubagentSpeedMode: parseOpenAICodexSpeedDefault(newSubagentSpeedMode) ?? undefined,
+    reasoningEffort: parseOpenAICodexReasoningEffort(reasoningEffort) ?? undefined,
     models: models === undefined ? undefined : [...new Set(models)],
     enableProxy: enableProxy ?? false,
     proxyUrl: proxyUrl === undefined ? DEFAULT_OPENAI_CODEX_PROXY_URL : normalizeOpenAICodexProxyUrl(proxyUrl)!,
     contextWindowOverrides: overrides === undefined ? undefined : Object.freeze(overrides),
     enableSearch,
+    enableReserveFallback: false,
+    enableNewSessionFastMode: enableNewSessionFastMode ?? false,
+    enableNewSubagentFastMode: enableNewSubagentFastMode ?? false,
+    enableNativeCompaction: enableNativeCompaction ?? false,
     enableImageTool,
     enableImageGeneration: enableImageGeneration ?? false,
+    imageModelHint: imageModelHint ?? DEFAULT_OPENAI_CODEX_IMAGE_MODEL_HINT,
     autoReviewDisclosureAcknowledged: autoReviewDisclosureAcknowledged ?? false,
     enableAutoReview: enableAutoReview ?? false,
     searchModel,

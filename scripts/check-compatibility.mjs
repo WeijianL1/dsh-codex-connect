@@ -3,6 +3,8 @@
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import semver from 'semver'
+import { dshAdmission } from '../src/dsh-admission.mjs'
 
 const ROOT = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = join(ROOT, '..')
@@ -10,9 +12,23 @@ const COMPATIBILITY_FILE = join(REPO_ROOT, 'compatibility.json')
 const PACKAGE_FILE = join(REPO_ROOT, 'package.json')
 const JSON_SCHEMA_VERSION = 1
 const REQUIRED_NODE_RANGE = '^22.19.0 || >=24.0.0'
-const REQUIRED_DSH_VERSION = '0.1.2-rc.1'
-const REQUIRED_PI_AI_RANGE = '^0.84.2'
+const REQUIRED_DSH_VERSION = '0.2.1-alpha.1'
+const DEV_DSH_VERSION = '0.1.7-rc.1'
+const RC4_AND_RC5 = ['0.2.2-rc.4', '0.2.2-rc.5']
+const ALPHA2 = '0.2.3-alpha.2'
+const ALPHA3 = '0.2.3-alpha.3'
+const DSH_03_ALPHA1 = '0.3.0-alpha.1'
+const DSH_03_ALPHA1_REQUIREMENTS = { node: '^24.22.3 || >=26.13.1', cordis: '~4.2.0-alpha.4' }
+const DSH_03_RC1 = '0.3.0-rc.1'
+const DSH_03_RC1_REQUIREMENTS = { node: '^24.22.3 || >=26.13.1', cordis: '~4.2.0' }
+const ALPHA3_REQUIREMENTS = { node: '^24.22.3 || >=26.13.1', cordis: '~4.2.0-alpha.2' }
+const ALPHA2_REQUIREMENTS = { node: '^24.22.3 || >=26.13.1', cordis: '4.2.0-alpha.1' }
+const REQUIRED_DSH_VERSIONS = [REQUIRED_DSH_VERSION, '0.2.1-alpha.2', '0.2.1-alpha.3', '0.2.1-alpha.4', '0.2.1-alpha.5', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', ...RC4_AND_RC5, ALPHA2, ALPHA3, DSH_03_ALPHA1, DSH_03_RC1]
+const REQUIRED_DSH_RANGE = dshAdmission.range
+const REQUIRED_PI_AI_RANGE = '0.85.1'
 const PI_AI_PACKAGE = '@earendil-works/pi-ai'
+const SCHEMASTERY_PACKAGE = '@deepseek-ai/schemastery'
+const REQUIRED_SCHEMASTERY_VERSION = '3.18.4'
 const MAX_PACKAGE_JSON_SEARCH_DEPTH = 8
 
 function fail(message) {
@@ -34,10 +50,7 @@ function nodeStatus(value) {
 }
 
 function piAiStatus(value) {
-  const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(value.trim())
-  if (match === null) return 'incompatible'
-  const [major, minor, patch] = match.slice(1).map(Number)
-  return major === 0 && minor === 84 && patch >= 2 ? 'compatible' : 'incompatible'
+  return value.trim() === REQUIRED_PI_AI_RANGE ? 'compatible' : 'incompatible'
 }
 
 async function readJson(filename) {
@@ -92,6 +105,7 @@ async function main() {
   if (compatibility.schemaVersion !== JSON_SCHEMA_VERSION) fail('compatibility.json schemaVersion must be 1')
   if (compatibility.engines?.node !== REQUIRED_NODE_RANGE) fail('compatibility.json Node engine mismatch')
   if (compatibility.dshPluginApi?.version !== REQUIRED_DSH_VERSION) fail('compatibility.json DSH plugin API version mismatch')
+  if (JSON.stringify(compatibility.dshPluginApi?.versions) !== JSON.stringify(REQUIRED_DSH_VERSIONS)) fail('compatibility.json DSH plugin API versions mismatch')
   if (!Array.isArray(compatibility.dshPluginApi?.packages) || compatibility.dshPluginApi.packages.length === 0) {
     fail('compatibility.json must list DSH plugin API packages')
   }
@@ -104,17 +118,45 @@ async function main() {
   if (packageJson.engines?.node !== REQUIRED_NODE_RANGE) fail('package.json Node engine mismatch')
 
   const peers = packageJson.peerDependencies ?? {}
+  if (JSON.stringify(compatibility.dshPluginApi.hostRequirements) !== JSON.stringify({ [ALPHA2]: ALPHA2_REQUIREMENTS, [ALPHA3]: ALPHA3_REQUIREMENTS, [DSH_03_ALPHA1]: DSH_03_ALPHA1_REQUIREMENTS, [DSH_03_RC1]: DSH_03_RC1_REQUIREMENTS })) {
+    fail('compatibility.json must declare the exact runtime requirements for the declared DSH preview releases')
+  }
+  const hostNode = compatibility.dshPluginApi.node
+  if (hostNode?.range !== '>=24.9.0' || JSON.stringify(hostNode.dshVersions) !== JSON.stringify(RC4_AND_RC5)
+    || ![hostNode.range, ALPHA2_REQUIREMENTS.node, ALPHA3_REQUIREMENTS.node, DSH_03_ALPHA1_REQUIREMENTS.node, DSH_03_RC1_REQUIREMENTS.node].every(range => semver.subset(range, REQUIRED_NODE_RANGE))) {
+    fail('Node engine requirements must match the declared DSH Hosts')
+  }
+  const cordis = compatibility.dshPluginApi.cordis
+  const cordisPeer = peers['@deepseek-ai/cordis']
+  if (cordis?.range !== '^4.1.0' || JSON.stringify(cordis.dshVersions) !== JSON.stringify(RC4_AND_RC5)
+    || typeof cordisPeer !== 'string'
+    || ![cordis.range, ALPHA2_REQUIREMENTS.cordis, ALPHA3_REQUIREMENTS.cordis, DSH_03_ALPHA1_REQUIREMENTS.cordis, DSH_03_RC1_REQUIREMENTS.cordis].every(range => semver.subset(range, cordisPeer))) {
+    fail('Cordis peer range must admit the declared DSH Host requirements')
+  }
   for (const [name, version] of Object.entries(peers)) {
-    if (name.startsWith('@deepseek-ai/dsh-') && version !== REQUIRED_DSH_VERSION) {
-      fail(`peer dependency ${name} must be pinned to ${REQUIRED_DSH_VERSION}`)
+    if (name.startsWith('@deepseek-ai/dsh-') && version !== REQUIRED_DSH_RANGE) {
+      fail(`peer dependency ${name} must match ${REQUIRED_DSH_RANGE}`)
     }
   }
-  if (peers[PI_AI_PACKAGE] !== REQUIRED_PI_AI_RANGE) fail(`peer dependency ${PI_AI_PACKAGE} must match ${REQUIRED_PI_AI_RANGE}`)
+  const dependencies = packageJson.dependencies ?? {}
+  if (dependencies[PI_AI_PACKAGE] !== REQUIRED_PI_AI_RANGE) fail(`runtime dependency ${PI_AI_PACKAGE} must match ${REQUIRED_PI_AI_RANGE}`)
+  if (dependencies[SCHEMASTERY_PACKAGE] !== REQUIRED_SCHEMASTERY_VERSION) fail(`runtime dependency ${SCHEMASTERY_PACKAGE} must match ${REQUIRED_SCHEMASTERY_VERSION}`)
+  if (peers[PI_AI_PACKAGE] !== undefined || peers[SCHEMASTERY_PACKAGE] !== undefined) {
+    fail('plugin-owned runtime dependencies must not also be peer dependencies')
+  }
 
   const declaredPackages = compatibility.dshPluginApi.packages
+  const mandatoryPeers = Object.keys(peers).filter(name => name.startsWith('@deepseek-ai/dsh-')
+    && packageJson.peerDependenciesMeta?.[name]?.optional !== true).sort()
+  if (JSON.stringify([...declaredPackages].sort()) !== JSON.stringify(mandatoryPeers)) {
+    fail('compatibility API package list must cover every mandatory DSH peer exactly once')
+  }
   const installedDeclared = Object.fromEntries(await Promise.all(declaredPackages.map(async name => [name, await installedPackageVersion(name)])))
+  const installedDshVersion = installedDeclared['@deepseek-ai/dsh-llm']
+  if (installedDshVersion !== DEV_DSH_VERSION) fail('installed development SDK does not match its exact pin')
   for (const name of declaredPackages) {
-    if (installedDeclared[name] !== REQUIRED_DSH_VERSION) fail(`installed ${name} does not match ${REQUIRED_DSH_VERSION}`)
+    if (packageJson.devDependencies?.[name] !== DEV_DSH_VERSION) fail(`development SDK ${name} must match ${DEV_DSH_VERSION}`)
+    if (installedDeclared[name] !== installedDshVersion) fail(`installed ${name} does not match the other DSH API packages`)
   }
   const installedPiAi = await installedPackageVersion(PI_AI_PACKAGE)
   if (installedPiAi === undefined || piAiStatus(installedPiAi) !== 'compatible') {
@@ -127,8 +169,9 @@ async function main() {
     status: nodeStatus(process.version),
   }
   const packages = Object.fromEntries([
-    ['@deepseek-ai/dsh-llm', packageEntry(REQUIRED_DSH_VERSION, installedDeclared['@deepseek-ai/dsh-llm'])],
-    ['@deepseek-ai/dsh-llm-pi-ai', packageEntry(REQUIRED_DSH_VERSION, installedDeclared['@deepseek-ai/dsh-llm-pi-ai'])],
+    ['@deepseek-ai/dsh-llm', packageEntry(DEV_DSH_VERSION, installedDeclared['@deepseek-ai/dsh-llm'])],
+    ['@deepseek-ai/dsh-llm-pi-ai', packageEntry(DEV_DSH_VERSION, installedDeclared['@deepseek-ai/dsh-llm-pi-ai'])],
+    ['@deepseek-ai/dsh-compaction', packageEntry(DEV_DSH_VERSION, installedDeclared['@deepseek-ai/dsh-compaction'])],
     [PI_AI_PACKAGE, { supported: REQUIRED_PI_AI_RANGE, installed: installedPiAi, status: piAiStatus(installedPiAi) }],
   ])
   const report = {
