@@ -9,6 +9,9 @@ import {
 } from './compatibility.ts'
 export { CODEX_CONNECT_VERSION } from './version.ts'
 import { CODEX_CONNECT_VERSION } from './version.ts'
+import { readDshInstallationMetadata, readInstalledPluginVersion } from './installation-metadata.ts'
+import { openAICodexPluginVersionState } from './runtime-identity.ts'
+import type { OpenAICodexRuntimeIdentity } from './runtime-identity.ts'
 
 /** Inputs that are safe to obtain without booting OAuth. */
 export interface OpenAICodexDiagnosticOptions {
@@ -30,6 +33,7 @@ export interface OpenAICodexDiagnosticReport {
   package: 'dsh-codex-connect'
   version: string
   node: string
+  identity: OpenAICodexRuntimeIdentity
   credentialFile: {
     path: string
     state: 'missing' | 'owner-only' | 'permissions-too-broad' | 'not-a-regular-file' | 'unreadable-metadata'
@@ -87,15 +91,34 @@ export async function diagnoseOpenAICodex(
 
   const providerConflict = options.providerIds?.includes(OPENAI_CODEX_PROVIDER) ?? false
   const compatibility = await detectCompatibility(options.compatibilityOptions)
-  const hints: string[] = []
+  const installAnchor = options.compatibilityOptions?.installAnchor
+  const installation = installAnchor === undefined ? undefined : await readDshInstallationMetadata(installAnchor)
+  const installedPluginVersion = await readInstalledPluginVersion(options.compatibilityOptions?.pluginManifestPath) ?? null
+  const identity: OpenAICodexRuntimeIdentity = {
+    scope: installation === undefined ? 'standalone' : 'selected-installation',
+    loadedPluginVersion: CODEX_CONNECT_VERSION,
+    installedPluginVersion,
+    pluginVersionState: openAICodexPluginVersionState(CODEX_CONNECT_VERSION, installedPluginVersion),
+    dshMetadataSource: installation !== undefined ? 'explicit-install-anchor'
+      : installAnchor === undefined && installedPluginVersion !== null ? 'plugin-installation' : 'unknown',
+  }
+  const hints: string[] = [installation === undefined
+    ? 'Standalone diagnostics do not observe a running Host or browser client. Local dependency metadata is not running-Host proof.'
+    : 'The explicit install anchor selects installation metadata only; it does not prove that installation is running or observe its browser client.']
   if (state === 'missing') hints.push('Sign in only when you are ready; installation does not start OAuth.')
   if (state === 'permissions-too-broad') hints.push(`Restrict the OAuth file to its owner before use (current mode ${mode}).`)
   if (state === 'not-a-regular-file') hints.push('Replace the OAuth path with an owner-only regular file created by Codex Connect login.')
   if (state === 'unreadable-metadata') hints.push('Harness could not inspect the OAuth file metadata; check the parent directory and file ownership.')
   if (providerConflict) hints.push(openAICodexConflictMessage())
   if (!providerConflict) hints.push('If Harness reports a duplicate openai-codex adapter, remove the legacy bundle or manual provider row.')
-  if (compatibility.status === 'incompatible') {
-    hints.push('Compatibility mismatch: install the declared DSH plugin API versions with @earendil-works/pi-ai ^0.84.2, then run doctor again; no files are changed automatically.')
+  if (compatibility.status === 'known-bad') {
+    hints.push('This DSH version is explicitly excluded from the installation requirements. See the installation guide for verified pairings.')
+  } else if (compatibility.status === 'unverified-in-range') {
+    hints.push('The DSH version is within the installation range and has no verified runtime pairing. Task automation requires an exact verified Host.')
+  } else if (compatibility.status === 'incompatible') {
+    hints.push(`This Node version does not satisfy ${compatibility.node.supported} for the selected pairing. Keep the current DSH version while diagnosing Node compatibility.`)
+  } else if (compatibility.status === 'unverified') {
+    hints.push('Dependency versions are outside the declared supported set. This combination is unverified, not proven broken. Keep the current DSH installation; investigate specific failures or consult the maintainer before changing versions.')
   } else if (compatibility.status === 'unknown') {
     hints.push('Compatibility is unknown: verify the declared DSH plugin API and @earendil-works/pi-ai versions, then run doctor again.')
   }
@@ -104,6 +127,7 @@ export async function diagnoseOpenAICodex(
     package: 'dsh-codex-connect',
     version: CODEX_CONNECT_VERSION,
     node: process.version,
+    identity,
     credentialFile: { path, state, ...mode === undefined ? {} : { mode } },
     capabilities: {
       modelProvider: true,

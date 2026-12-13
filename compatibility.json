@@ -4,19 +4,65 @@
     "node": "^22.19.0 || >=24.0.0"
   },
   "dshPluginApi": {
-    "version": "0.1.2-rc.1",
+    "version": "0.2.1-alpha.1",
+    "versions": [
+      "0.2.1-alpha.1",
+      "0.2.1-alpha.2",
+      "0.2.1-alpha.3",
+      "0.2.1-alpha.4",
+      "0.2.1-alpha.5",
+      "0.2.1-rc.1",
+      "0.2.1-rc.2",
+      "0.2.1-rc.3",
+      "0.2.1-rc.4",
+      "0.2.1-rc.5",
+      "0.2.2-alpha.3",
+      "0.2.2-rc.1",
+      "0.2.2-rc.2",
+      "0.2.2-rc.3",
+      "0.2.2-rc.4",
+      "0.2.2-rc.5",
+      "0.2.3-alpha.2",
+      "0.2.3-alpha.3",
+      "0.3.0-alpha.1",
+      "0.3.0-rc.1"
+    ],
+    "node": {
+      "range": ">=24.9.0",
+      "dshVersions": ["0.2.2-rc.4", "0.2.2-rc.5"]
+    },
+    "cordis": {
+      "range": "^4.1.0",
+      "dshVersions": ["0.2.2-rc.4", "0.2.2-rc.5"]
+    },
+    "hostRequirements": {
+      "0.2.3-alpha.2": { "node": "^24.22.3 || >=26.13.1", "cordis": "4.2.0-alpha.1" },
+      "0.2.3-alpha.3": { "node": "^24.22.3 || >=26.13.1", "cordis": "~4.2.0-alpha.2" },
+      "0.3.0-alpha.1": { "node": "^24.22.3 || >=26.13.1", "cordis": "~4.2.0-alpha.4" },
+      "0.3.0-rc.1": { "node": "^24.22.3 || >=26.13.1", "cordis": "~4.2.0" }
+    },
+    "admission": {
+      "minimum": "0.2.2-rc.1",
+      "before": "0.3.0-0",
+      "denied": []
+    },
     "packages": [
       "@deepseek-ai/dsh-agent",
       "@deepseek-ai/dsh-atomic-write",
       "@deepseek-ai/dsh-attachment",
+      "@deepseek-ai/dsh-client-ui-chat",
+      "@deepseek-ai/dsh-client-ui-layout",
+      "@deepseek-ai/dsh-client-ui-primitives",
+      "@deepseek-ai/dsh-client-ui-tool",
+      "@deepseek-ai/dsh-compaction",
       "@deepseek-ai/dsh-home-paths",
       "@deepseek-ai/dsh-host-webserver",
-      "@deepseek-ai/dsh-invariants",
       "@deepseek-ai/dsh-llm",
       "@deepseek-ai/dsh-llm-pi-ai",
       "@deepseek-ai/dsh-fs",
       "@deepseek-ai/dsh-session",
       "@deepseek-ai/dsh-settings",
+      "@deepseek-ai/dsh-timeout",
       "@deepseek-ai/dsh-tools",
       "@deepseek-ai/dsh-util-values",
       "@deepseek-ai/dsh-web"
@@ -24,6 +70,6 @@
   },
   "piAi": {
     "package": "@earendil-works/pi-ai",
-    "version": "^0.84.2"
+    "version": "0.85.1"
   }
 }

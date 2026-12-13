@@ -1,87 +1,65 @@
 # Codex Connect
 
-[![npm version](https://img.shields.io/npm/v/dsh-codex-connect/alpha?label=npm%20alpha&color=cb3837)](https://www.npmjs.com/package/dsh-codex-connect)
+把你的 ChatGPT 订阅作为 `openai-codex` 模型提供方接入 DeepSeek Harness。Codex Connect 是社区 Alpha 插件。
 
 [English](../README.md) | 中文
 
-通过 OAuth 把你的 ChatGPT 订阅接入 DeepSeek Harness，并提供可选的 GPT Image 图片生成、由用户控制的默认设置、Harness 原生审批、诊断与可靠的会话恢复。
+## 快速开始
+
+### 1. 安装
+
+先运行 `dsh --version`。如果版本是 DSH `0.2.2-rc.5`，可以装入 Web profile：
+
+```sh
+dsh plugin --profile web add dsh-codex-connect@0.2.0-alpha.16
+dsh web
+```
+
+| 要求 | 已验证的默认组合 |
+| --- | --- |
+| DeepSeek Harness | `0.2.2-rc.5`（2026-12-12 的 DSH npm `latest`，宿主包版本须一致） |
+| Codex Connect | `0.2.0-alpha.16`（2026-12-12 的 npm `latest`） |
+| Node.js | `此宿主要求 >=24.9.0` |
+| 账户 | 支持所选 Codex 模型的 ChatGPT OAuth 账户 |
+
+在这个精确的 DSH 版本上，`dsh-codex-connect@latest` 解析为 Alpha 16，已通过隔离安装和无凭据启动检查。需要可重复安装时，请使用上方的精确版本。其他 DSH 版本和 Desktop 请先查完整版本表和安装说明。[安装与升级](../INSTALL.md) · [Alpha 16 发布与晋升记录](release-notes/0.2.0-alpha.16.md)
+
+将 `web` 替换为现有 profile 名，启动 Harness 时也使用同一个 profile。从 DSH 源码目录执行时，请在命令前加 `pnpm`。
+
+**想试 Astra 6.3？** [Alpha 19](https://github.com/franksong2702/dsh-codex-connect/releases/tag/v0.2.0-alpha.19) 在 DSH Web `0.2.2-rc.3` 上实测了文本问答。使用精确版本 `dsh-codex-connect@0.2.0-alpha.19`，授权后手动选 GPT-6.3-Astra。
+
+**官方 Desktop `0.2.3-alpha.3`：** 在「插件」中选择已实测的 [Alpha 18](https://github.com/franksong2702/dsh-codex-connect/releases/tag/v0.2.0-alpha.18)，见[桌面安装步骤](../INSTALL.md#official-desktop)。这两种预览组合都不改变 npm `latest`。
+
+### 2. 授权并选择模型
+
+打开 **设置 → 模型 → Openai-Codex → 授权**，然后亲自在浏览器中完成批准。如果内嵌窗口被拦截，请用 **打开 ChatGPT 登录页面**。在 Harness 的常规模型选择器中选择一个 `openai-codex` 模型。
+
+不要把授权 URL、code、token 或账户标识粘贴到 issue、日志、聊天或配置文件中。在另一台设备上使用浏览器时，可通过默认收起的手动回调表单完成当前登录，无需转发 localhost 回调端口；请遵循[远程浏览器授权](reference.zh.md#远程浏览器授权)说明。
+
+### 3. 检查安装
+
+若要求诊断不经过包管理器，请直接运行已经安装的 bin（替换为已经独立识别的实际路径）：
+
+```sh
+node /absolute/profile/node_modules/dsh-codex-connect/lib/bin.js doctor --json \
+  --install-anchor /absolute/dsh/node_modules/@deepseek-ai/dsh/package.json
+```
+
+`doctor --json` 只读本地安装元数据，不请求网络或输出原始凭据；指定安装锚点不证明该安装正在运行。`dsh plugin exec` 等包装命令自身可能核对或安装依赖。详见[运行身份与直接诊断](runtime-identity.md)，包括 Desktop/ASAR 限制。包含本改动的开发构建还会在设置中区分页面、Host 已加载和磁盘安装版本。诊断通过不代表模型权限，实际请求须另获授权。
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/franksong2702/dsh-codex-connect/main/docs/assets/zh/hero.jpg" alt="Codex Connect — 为 DeepSeek Harness 接入 ChatGPT OAuth" width="100%">
 </p>
 
-Codex Connect 为 DeepSeek Harness 添加 ChatGPT OAuth 和 `openai-codex` 模型提供方。所选模型仍运行在标准 Harness agent loop 中，因此工具、权限、审批提示、附件、会话持久化、压缩与恢复继续由 Harness 管理。
+## 核心能力
 
-插件采用增量安装：不会替换默认模型或全局搜索提供方。搜索、`view_image`、GPT Image 图片生成和自动审查均需显式开启。它不会把 ChatGPT 订阅变成 OpenAI Platform API Key。
+Codex Connect 提供模型接入。工具、权限、审批、附件、会话、压缩和恢复由 Harness 管理。安装插件会保留现有默认模型和搜索路由。本社区项目独立于 OpenAI 和 DeepSeek，通过 ChatGPT OAuth 接入订阅。
 
-## 主要能力
-
-- 从 **设置 → 模型** 登录 ChatGPT，管理最多 16 个本地保存的账户，并选择后续请求使用的账户。
-- 读取已安装的上游 Codex 模型目录；如果目录尚未包含 `gpt-6-astra`，Codex Connect 会补充兼容元数据，上游一旦提供同名模型便原样优先使用上游定义。
-- 为 GPT Codex 对话显示会话级 Fast Mode，以及服务端返回的 `5h` 和 `7d` 额度窗口。
-- 将当前 DSH/plugin 组合与公开兼容性记录比较，只给出更新指引，不执行升级。
-- 可选接入 Codex 搜索、安全的本地或公网图片查看、GPT Image 图片生成和 Codex 自动审查。
-- 无需打印凭据或启动 OAuth 即可诊断安装状态。
-
-发现模型不等于账户获得权限。OpenAI 会在每次请求时判断所选账户能否使用该模型；无权限时请求会明确失败，Codex Connect 不会静默切换模型或账户。
-
-## 快速开始
-
-下面的命令是 DSH `0.1.2-rc.1` 已验证的公开组合。请先运行 `dsh --version`；其他 DSH 版本请查阅 [INSTALL.md](../INSTALL.md)。`alpha` 是会移动的 npm tag，不代表兼容性保证。本 README 描述当前 `main`；在所示包版本之后合入的改动，要等下一次 Alpha 发布才会进入公开包。
-
-### 1. 安装一个精确版本
-
-```sh
-dsh plugin --profile web add dsh-codex-connect@0.1.0-alpha.4.28
-```
-
-将 `web` 替换为你正在使用的 profile 名。从 DeepSeek Harness 源码 checkout 执行时，请在命令前加 `pnpm`。安装后，profile 的默认模型和搜索路由必须保持不变。
-
-### 2. 启动 Harness 并授权
-
-```sh
-dsh web
-```
-
-打开 **设置 → 模型 → Openai-Codex**，点击 **授权**，然后亲自在浏览器中完成批准。如果内嵌窗口被拦截，请用 **打开 ChatGPT 登录页面** 在系统浏览器中继续。
-
-不要把授权 URL、code、token 或账户标识粘贴到 issue、日志、聊天或配置文件中。
-
-### 3. 选择模型
-
-在 Harness 的常规模型选择器中选择一个 `openai-codex` 模型。所有界面语言均保留模型的规范名称。若要缩短列表，请打开 **更多设置 → 模型**；隐藏模型只影响发现，不会禁用按精确 ID 路由。
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/franksong2702/dsh-codex-connect/main/docs/assets/zh/model-selector.jpg" alt="DeepSeek Harness 模型选择器中的 OpenAI Codex 模型" width="360">
-</p>
-
-### 4. 验证安装
-
-```sh
-dsh --profile web --dump-config
-dsh plugin --profile web exec dsh-codex-connect status --json
-dsh plugin --profile web exec dsh-codex-connect doctor --json
-```
-
-有效配置应当恰好包含一条 `llm-openai-codex`。已登录时 `status --json` 返回 `0`；未登录时返回 `1`，但不会启动 OAuth。`doctor --json` 输出一份不含敏感信息的诊断文档。
-
-## 账户、模型与额度
-
-“模型”卡片和“插件配置”页面共享同一份账户状态。**管理账户**可以添加、选择或移除账户。浏览器响应只会包含插件生成的账户 key 和脱敏标签，不会暴露 OAuth token 或原始 OpenAI account id。
-
-- 添加账户期间，当前账户仍可继续使用。
-- 取消新的授权或等待超时，不会删除任何已有账户，并会关闭已接受的回调连接，包括未完成的 HTTP 请求。待处理授权默认 10 分钟后过期；`oauthTimeoutMs` 接受 1,000–1,800,000 毫秒，并在插件加载时应用。
-- 切换账户只影响后续请求。每个请求会在解析认证前固定当前账户，因此并发切换不会混用凭据。
-- 额度、搜索、图片生成和自动审查会在 token 刷新期间保持同一请求账户。每次额度响应的用量与账户标签来自同一快照；并发切换时，旧快照可能显示到下次刷新，但不会把它的额度标为另一个账户的。
-- 如果还有其他账户，移除当前账户时必须选择替代账户；移除最后一个账户即退出登录；**退出所有账户**会删除本地保存的全部 Codex 凭据。
-- 请求被拒绝时，Codex Connect 不会自动轮换账户或进行故障切换。
-
-凭据修改最多等待写锁 20 秒，以便正在进行的 token 刷新完成。等待超时会使操作失败，但不会删除其他写入者的锁或更改已保存的账户。进程崩溃遗留的锁需要操作者确认没有写入者运行后再恢复。
-
-GPT Codex 对话的 Composer 会显示两个会话级控件：
-
-- **Fast Mode** 只为当前对话请求更快的 `1.5×` 模式。默认关闭，也不会更换模型。
-- **额度条**只显示服务端实际返回的 `5h` 和 `7d` 窗口，并显示精确剩余百分比与重置时间。`gpt-5.3-codex-spark` 使用独立的 Spark 额度桶。Codex Connect 不会虚构缺失窗口，也不会根据套餐名称隐藏已返回窗口。
+- **账户：**在 DSH 主机上保存最多 16 个账户，手动选择后续请求使用的活动账户，不按会话绑定。请求保持已固定的账户，插件不会自动轮换或静默故障切换。
+- **模型与 Astra 支持：**当前已验证的 DSH 与插件组合已支持 `gpt-6-astra`。插件补充缺失的模型定义，提供 Low、Medium、High、Xhigh 和 Max 五档推理强度；Default 保持提供方默认值。已保存的 Off/Minimal 选择需要[明确更新](../MIGRATION.md#astra-reasoning-selections)。安装的依赖目录包含 Astra 时，插件保留其原生元数据，同时维持这五档已校准的推理选择。模型出现在列表中，不代表当前账户具有调用权限；新依赖版本的整体兼容性仍需单独验证。
+- **Fast Mode：**为单个对话请求优先服务，默认关闭。可分别为新建主对话和新建子代理对话启用默认值，不改变已有对话。实际速度和额度消耗取决于服务端，不保证固定提速倍数。
+- **额度：**显示服务端返回的 `5h`、`7d` 窗口及重置时间，已登录且标签页可见时通常每 60 秒刷新一次；失败后延长重试间隔。不虚构缺失窗口；Spark 使用独立额度桶。
+- **插件更新：**检查 Codex Connect 新版本，不自动安装，也不建议更改 DSH。宿主兼容性信息通过主动运行的本地诊断查看。
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/franksong2702/dsh-codex-connect/main/docs/assets/composer-capabilities.jpg" alt="DeepSeek Harness Composer 中的 Fast Mode 与额度控件" width="820">
@@ -89,136 +67,93 @@ GPT Codex 对话的 Composer 会显示两个会话级控件：
 
 ## 可选能力
 
-新安装只注册模型提供方，其他能力全部保持关闭：
+Alpha 4.40 还会在旧提供方目录缺失时补充 `gpt-6-sol` 和 `gpt-6-luna`，已有原生定义时保留其元数据。两者提供 Low 到 Max（含 Xhigh），Default 不指定推理档位；尚未实现 Codex Sol 的 Ultra 编排模式。新任务可明确授权使用它们，但已有授权及 GPT-5.6 Sol／Medium 起步不变；Luna Reserve 后续已移除。模型出现在目录中不代表账户具有调用资格。参见[兼容范围与验证](experiments/gpt6-sol-luna-compatibility.md)。
 
-```yaml
-- id: llm-openai-codex
-  config:
-    enableProxy: false
-    enableSearch: false
-    enableImageTool: false
-    enableImageGeneration: false
-    enableAutoReview: false
-```
+以下选项在新安装时全部关闭。请在 **设置 → 插件 → 插件配置 → Codex Connect** 或 **设置 → 模型 → Openai-Codex → 更多设置** 中编辑，再点击 **保存更改**。发生冲突或保存失败时会保留草稿。 使用 DSH `0.2.3-alpha.2` 和 Alpha 17 源码构建时，请参阅[对应的设置入口](../INSTALL.md#optional-configuration)。
 
-请在 **设置 → 插件 → 插件配置 → Codex Connect** 或 **设置 → 模型 → Openai-Codex → 更多设置** 中编辑这些选项。修改会暂存到点击 **保存更改** 为止。保存会一次提交所有已编辑字段，并保留其他页面对未编辑字段的修改。发生编辑冲突或保存失败时会保留草稿；放弃草稿可重新加载最新设置。大多数设置只影响本插件；启用 Codex 搜索还会把它选为整个 profile 当前使用的搜索路由。
+| 能力 | 启用字段 | 重要行为 |
+|---|---|---|
+| 代理 | `enableProxy` | 不带凭据的 HTTP(S)，只作用于本插件流量，包括压缩的 OAuth 和额度响应；无关的 Fetch 请求仍使用宿主原来的传输方式。代理请求失败不会静默改走直连。 |
+| Codex 搜索 | `enableSearch` | 将整个 profile 的搜索路由切换为 Codex；关闭后恢复之前的路由。 |
+| 图片查看 | `enableImageTool` | 为视觉模型添加 `view_image`，读取本地文件和经过校验的公网 HTTP(S) 图片。 |
+| GPT Image 图片生成与编辑 | `enableImageGeneration` | 根据提示词生图，或编辑明确选定的会话图片并使用有顺序的参考图；可用性、尺寸和额度仍由账户及服务端控制。同时作为跨路由图片句柄桥接的开关：在非 Codex 路由上把 Codex Connect 图片选择句柄持久化到图片工具结果中，使图片编辑在这些路由上同样可用；`openai-codex` 路由会跳过，因为其适配器已在每次请求时注入相同句柄。可选 `imageHandleBridgeTools` 可将桥接限定到指定工具。 |
+| 自动审查 | `enableAutoReview` | 将有界的审批上下文、工具参数、工作目录和待执行动作发送到 `chatgpt.com`，首次启用需要确认。失败时交还人工审批。 |
 
-### 代理
+**Luna Reserve 已移除。** 旧 `enableReserveFallback` 开关会被忽略，不再协商或自动切换模型。旧 `gpt-reserve` 会话须由用户明确选择普通模型；如宿主不支持在原会话切换，请保留原会话并用所选普通模型新建对话。旧 return 文件原样保留，不读取、迁移或删除。账户额度 UI 和只读额度工具仍使用普通 60 秒缓存及失败冷却，不后台轮询。参见[迁移说明](reference.zh.md#luna-reserve-回退)。
 
-关闭代理或卸载插件时，先给活动代理操作一秒收尾，再销毁本实例的连接池，最多再等待一秒完成。关闭期间拒绝新的代理操作；被中断的请求不会改走直连重试。代理管理器无法强制终止任意应用回调。作用域 dispatcher 会保留至迟到回调结束，防止它们绕过已销毁的代理；无关流量仍使用宿主 dispatcher。
+使用你当前 GPT 订阅计划提供的图片生成能力。成功生成的图片会显示在对话回复下方，无需展开处理过程；原工具卡片仍保留在处理过程里。生成原文件与附件预览分开保存；关闭能力或卸载插件不会删除这些文件。存储和访问规则见[配置与恢复](reference.zh.md#搜索与图片工具)。
 
-默认使用直连。启用后，不带凭据的 HTTP(S) proxy 只应用于本插件的模型、OAuth、刷新、额度、搜索、图片和自动审查流量。检测只检查标准代理环境变量和文档列出的 loopback 候选地址，不调用模型、不消耗额度，也不保存设置。代理请求失败时，绝不会静默改走直连。加载 Codex Connect 不会替换 Node 的环境代理 dispatcher，因此其他 Harness 请求会继续使用进程已有的代理策略。
+自动审查在 Harness 策略判定需要审批后执行，不会绕过该策略。启用前请阅读[自动审查行为](auto-review.zh.md)。
 
-### 搜索与图片工具
+**可选的模型额度查询：** 在插件 profile 配置中显式设置 `enableQuotaTool: true` 并重新加载插件后，会注册只读工具 `codex_connect_quota`。默认关闭，自定义设置卡没有该开关。它只返回共享 Codex 窗口的剩余比例、重置时间和新鲜度，不返回余额或账户标识。详见[额度查询](quota-tool.md)及可选的 [skill 示例](skills/codex-quota-awareness/SKILL.md)。百分比不是任务预算；资源限制不能成为降低要求、跳过测试或安全检查的理由。
 
-- `enableSearch: true` 将 Codex 注册为可用搜索提供方，并用于整个 profile 的搜索。关闭时会注销该提供方，并恢复启用 Codex 搜索之前的路由。
-- 搜索从认证开始到读完响应共用 30 秒总期限。超过 1 MiB 的响应会被拒绝，失败时会取消尚未读完的响应体。调用方也可以提前取消搜索。
-- `enableImageTool: true` 为具备视觉能力的模型注册 `view_image`。远程读取只接受不带凭据的公网 HTTP(S)，并重新检查 DNS 与重定向。
-- `enableImageGeneration: true` 注册只接受提示词的 GPT Image 图片生成。使用你当前 GPT 订阅计划提供的图片生成能力。可用性、尺寸和额度仍由账户及服务端控制。
+## 常见问题与重要限制
 
-生成的原文件保存在 `$DSH_HOME/dsh-codex-connect/images/v1`；对话会收到另一份 DSH 附件预览。结果卡片会报告尺寸和文件大小，并可下载任一版本。原文件仅允许所有者访问，下载前会校验完整性，并且只对创建会话及继承了该结果的 fork 开放。关闭能力或卸载插件不会自动删除这些文件。
+### 凭据保存在哪里？
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/franksong2702/dsh-codex-connect/main/docs/assets/zh/image-generation.png" alt="包含提示词、下载操作与图片详情的 GPT Image 结果" width="780">
-</p>
+OAuth 凭据保存在运行 DSH 的主机上，由该主机用于向 OpenAI 认证和发起请求。正常浏览器账户响应只返回账户摘要，不返回原始 token。远程浏览器设备不一定是 DSH 主机。
 
-### 自动审查
+### 卸载插件会退出登录吗？
 
-`enableAutoReview: true` 允许 Codex reviewer 在 DSH 策略已经判定需要审批后，评估符合条件的 Harness 审批请求。每个 profile 首次启用时都需要确认，因为有界的近期审批上下文、工具参数、工作目录和待执行动作会发送到 `chatgpt.com`；隐藏推理和已保存凭据不会发送。只有完整、结构化的允许结果才能授权一次执行；歧义、格式错误、传输失败和超时都会交还人工审批。完整决策与重试规则见[自动审查](auto-review.zh.md)。
+不会。OAuth 状态单独保存在 `$DSH_HOME/.openai-codex-auth.json`（默认 `~/.dsh`），插件不会复制或修改 `~/.codex/auth.json`。只有确实要删除凭据时，才使用 **退出所有账户**，或在卸载前运行 `logout`。
 
-## 路由与配置
+### 可以给不同对话分别切换账户吗？
 
-安装 Codex Connect 不会选定默认模型或搜索提供方。启用 Codex 搜索后，插件会在该能力保持开启期间选中它；默认模型仍需在确实需要时另行选择。等价配置如下：
+后续 Codex 请求使用所选活动账户，每个对话不会各自绑定账户。Fast Mode 才是会话级设置。取消新的授权会保留已有账户；明确的刷新凭据撤销响应会提示重新授权，临时故障则保留账户供重试。详见[账户行为](reference.zh.md#账户模型与额度)。
 
-```yaml
-- id: agent-default-model
-  config:
-    provider: openai-codex
-    model: gpt-5.6-sol
+### 为什么列表中的模型调用失败？
 
-- id: llm-openai-codex
-  config:
-    enableSearch: true
-    searchMode: live
-    searchContextSize: medium
+模型 HTTP/SSE 请求失败时，会在原错误消息后附加有界、仅属于该请求的诊断信息。单凭 `overloaded` 消息不能认定账户被封锁。范围与复现方式见[持续错误诊断](experiments/issue-219-diagnostics.md)。
 
-```
+账户权限、插件与宿主兼容性、网络条件都会影响可用性。其他客户端可以使用，不代表此集成一定可用。OpenAI 控制模型权限、额度、上下文容量和服务行为；目录条目不是账户权限证明。
 
-主要插件选项如下：
+### 修改客户端请求头就能避免持续授权失败吗？
 
-| 字段 | 默认值 | 含义 |
-|---|---:|---|
-| `models` | 完整目录 | 可见的 Codex model id；空数组隐藏全部条目 |
-| `enableProxy` | `false` | Codex Connect 流量是否使用 `proxyUrl` |
-| `proxyUrl` | `http://127.0.0.1:7890` | 不带凭据的 HTTP(S) proxy origin；启用前不生效 |
-| `contextWindowOverrides` | 无 | 按模型设置客户端上下文预算 |
-| `enableSearch` | `false` | 注册 Codex 搜索，并在保存时将它选为搜索提供方 |
-| `enableImageTool` | `false` | 注册 `view_image` |
-| `enableImageGeneration` | `false` | 注册 GPT Image 图片生成 |
-| `enableAutoReview` | `false` | 使用 Codex 审查符合条件的审批请求 |
-| `searchModel` | `gpt-5.6-sol` | 独立搜索使用的模型 |
-| `searchMode` | `cached` | `cached`、`indexed` 或 `live` |
-| `searchContextSize` | `medium` | `low`、`medium` 或 `high` |
-| `searchMaxOutputTokens` | `10000` | 搜索使用的正整数输出预算 |
+目前没有这样的保证。Codex Connect 是第三方集成，不冒充 Codex Desktop，也不伪造安装标识或 attestation 请求头。pi-ai 模型/OAuth 路由与辅助路由目前采用不同的客户端身份。OpenAI 的 [App Server 文档](https://developers.openai.com/codex/app-server/)要求集成通过 `clientInfo` 标识自己的客户端，但这不能证明本插件直接调用后端接口的接受规则。`overloaded` 本身不是封锁证据。应保留有界诊断信息，对照成功和失败时段后再判断原因；请求 ID 仅私下提供，不公开 token 或完整会话归档。
 
-`contextWindowOverrides` 修改的是客户端预算，不是 OpenAI 服务端容量。未知模型 ID 或超过插件文档配置上限的值会明确失败。将整个字段设为 `null` 可屏蔽继承的全部覆盖值；将单个模型设为 `null` 可恢复其目录默认值，同时保留其他条目。请为输出和协议开销预留空间，并把更大的数值视为特定部署的实验，不能当作账户权限证据。所有权与持久化规则见 [Alpha 设计](design.zh.md)。
+### 可以保留原来的 `dsh-codex` 插件吗？
 
-## 诊断与恢复
+不能在同一份有效配置中并存：两者都会注册 `openai-codex`。请遵循 [MIGRATION.md](../MIGRATION.md)，只移除已经确认冲突的条目，不删除凭据或无关提供方。
 
-### 能力探针
+### 诊断能证明什么？
 
-本地报告不发送网络请求。增加 `--probe` 后会发送一条固定短请求，并可能消耗额度：
+`doctor` 只做本地检查。能力与 reviewer 探针在满足前置条件时可能联网并消耗额度。`auto-review-probe` 只检查 reviewer 路由和结构化响应，不验证完整 Harness 审批集成，也不执行被审查的动作。命令、限制与退出码见[诊断参考](reference.zh.md#能力探针)。
 
-```sh
-dsh plugin --profile web exec dsh-codex-connect capabilities --model gpt-5.6-sol --json
-dsh plugin --profile web exec dsh-codex-connect capabilities --model gpt-5.6-sol --probe --json
-dsh plugin --profile web exec dsh-codex-connect auto-review-probe --json
-```
+[verified-compatibility.json](../verified-compatibility.json) 缺少某个 DSH/plugin 组合，只表示尚未验证，不表示已知不可运行。不要根据旧组合推断新版宿主支持情况。
 
-除非传入 `--proxy <http(s)-origin>`，探针使用直连。`--timeout-ms <1..60000>` 可覆盖 30 秒期限。命令不跟随重定向、不重试，把响应限制在 64 KiB，并且不会刷新凭据。每项结果标为 `supported`、`rejected` 或 `unknown`；仅有模型目录条目不能证明账户权限。返回 `0` 表示该命令要求的检查均为可用，`1` 表示至少一项被拒绝，`2` 表示证据未知或调用无效。报告会省略凭据、account id、路径、proxy origin、response id、header 和生成文本。
-
-### 远程浏览器授权
-
-OAuth 路由默认只接受 loopback 浏览器。如果 DSH 运行在可信网络中的另一台设备，请在 DSH 主机上添加浏览器地址栏中的精确 origin：
-
-```sh
-dsh plugin --profile web exec dsh-codex-connect trust-origin http://192.168.1.20:3080
-dsh plugin --profile web exec dsh-codex-connect trusted-origins
-dsh plugin --profile web exec dsh-codex-connect untrust-origin http://192.168.1.20:3080
-```
-
-必须包含协议和端口，不能包含路径、query 或 fragment。不要把 OAuth 路由暴露到公网；网络不可信时请使用 SSH tunnel。Web 客户端只显示这些命令，不会自行修改 allowlist。
-
-### 迁移与冲突
-
-如果启动报告 `openai-codex` 冲突，请检查有效配置，只移除已经确认的旧 `dsh-codex` bundle 或手动 provider 条目。不要删除凭据或无关 provider。包迁移及 Alpha 4.10 搜索历史修复见 [MIGRATION.md](../MIGRATION.md)。
-
-OAuth 单独保存在 `$DSH_HOME/.openai-codex-auth.json`（默认 `~/.dsh`）；`~/.codex/auth.json` 绝不会被复制或修改。移除包不会删除 OAuth 状态。只有确实要删除凭据时才运行 `logout`。
-
-## 兼容性与安全
-
-- [verified-compatibility.json](../verified-compatibility.json) 是精确 DSH/plugin 组合的权威记录。请遵循 [INSTALL.md](../INSTALL.md)，不要根据当前记录推断未来兼容性。
-- 缺少兼容性记录只表示组合尚未验证，不表示已知不可运行。更新提醒会说明已有升级路径，但绝不会自动安装。
-- ChatGPT 套餐资格、模型权限、额度、服务端上下文容量和服务行为均由 OpenAI 控制，并可能变化。
-- shell、文件系统、skills、MCP、subagents、审批、权限、附件、会话持久化、压缩和恢复继续由 Harness 负责。
-- 安装、构建、测试、`doctor` 和包验证均不需要执行真实 OAuth。
-- 这是社区 Alpha 项目，与 OpenAI、ChatGPT、Codex、DeepSeek 或 DeepSeek Harness 不存在隶属关系，也未获得其背书。
-
-## 项目文档
+## 文档与开发
 
 - [安装与升级](../INSTALL.md)
+- [发布历史](release-notes/README.md)
+- [配置、诊断与恢复](reference.zh.md)
+- [本地请求计量：启用、报告与停用](request-metrics.zh.md)
+- [明确授权、有界的 bili 预处理活动（源码改动；默认关闭）](preflight-activity.zh.md)
 - [从 `dsh-codex` 迁移](../MIGRATION.md)
 - [架构与安全细节](design.zh.md)
 - [自动审查行为](auto-review.zh.md)
-- [Alpha 发布运行手册](../RELEASING.md)
-
-## 开发
+- [发布运行手册](../RELEASING.md)、[贡献指南](../CONTRIBUTING.md)和[安全政策](../SECURITY.md)
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm run check
+pnpm run test:browser
+pnpm run check:dsh-install
 ```
+
+`check` 包含静态检查、单元测试、构建、兼容性和打包检查。`lint:metadata` 检查包元数据与发布规则；`lint:source` 检查宿主与浏览器 TypeScript 中未处理或误用的 Promise、无效 await、重复 case 和不可达代码。浏览器回归与隔离 DSH 安装是另外两个命令。这些检查不使用真实 OAuth 授权，也不能替代真实账户验收。
 
 ## 许可证与致谢
 
 Codex Connect 的修改与新增工作 Copyright 2026 Frank Song。本项目包含派生自 [Yan-Zero/dsh-codex](https://github.com/Yan-Zero/dsh-codex) 的软件；上游内容继续保留 Copyright 2026 Yan-Zero。两部分均按 Apache-2.0 发布，详情见 [NOTICE](../NOTICE)。
+
+已发布的 `0.2.0-alpha.1` 将 `gpt-6.1-sol` 加入手动模型目录与配置选择器，支持 Low、Medium、High、Xhigh、Max；Default 不显式发送推理强度，不支持 Ultra 编排。该版本当时的 Codex 回退值为 272,000，允许的本地配置上限为 872,000；这不是 API 产品窗口，也不能证明账户访问权限。详见[元数据与验证](agent-notes/gpt61-sol-support.md)。不会扩大 Adaptive Task 授权。
+
+Alpha 5 能力校准：[来源对照](agent-notes/gpt61-capability-calibration.md) 区分锁定目录的 272k 回退值／872k 本地上限、搜索结果收录的官方 Work/Codex 产品文字所宣称的 500k，以及另一 API 产品的限制。该历史变更仅更新 Sol61 的策略来源锁定；当时的默认值、原生提供方元数据优先级和 Fast／effort 行为不变。没有验证账户或端点的实际容量。
+
+已发布的 #338 基础默认值后续修复：按官方 Work/Codex 产品默认策略，将 Sol61 缺失条目和已知旧内置静态元数据的基础默认值校准为 **500,000 token**。显式提供方元数据与用户覆盖值仍优先；其他模型、输出上限和 872,000 本地配置上限不变。[范围与证据](agent-notes/sol61-context-default.md) 区分校准默认值与真实路由容量。
+
+Alpha 11 已发布：手动模型目录与配置选择器新增 `gpt-6.1-terra`，保留文字/图片输入和既有 Responses 工具。官方 Codex 回退默认 500,000 tokens，本地可选上限 872,000、输出上限 128,000；上游原生元数据优先，但与 Sol61 一样仍套用 effort 遮罩。提供 Low、Medium、High、Xhigh、Max；Default 不发送 effort。锁定的 OAuth 目录未列出 API 的 `none`，Ultra 客户端编排不受支持。本轮不新增桌面 Computer Use 执行器、不扩大 Ultrafast 范围。[来源、范围及合成验证](agent-notes/gpt61-terra-support.md)；真实账户可用性尚未验证。
+
+未发布的源码候选：手动模型目录与配置选择器新增 `gpt-6.2-sol` 和 `gpt-6.2-astra`，保留文字/图片输入和既有 Responses 工具。两者的官方 Codex 回退默认值分别为 500,000 和 272,000 tokens，本地可选上限均为 872,000、输出上限为 128,000；上游原生元数据优先，同时仍套用既有 effort 遮罩。提供 Low、Medium、High、Xhigh、Max；Default 不发送 effort。Ultra 客户端编排不受支持，既有 Ultrafast 范围不变。[官方 Codex 模型目录](https://github.com/openai/codex/blob/6c0cee502d215e5df2dd9a303cf2e252229c9e12/codex-rs/models-manager/models.json)；真实账户可用性尚未验证。
+
+未发布的源码候选：可以手动选择 `gpt-6.3-astra`。其 [Codex 模型目录条目](https://github.com/openai/codex/blob/1e1d715641cf0f54eb2b7cc6402b5e4d6fc9027f/codex-rs/models-manager/models.json) 指定默认上下文为 272,000 tokens，上限为 872,000 tokens。选择该模型不会授予账户访问权限，也不会启用音频、Ultra、Persistent 或 Ultrafast。

@@ -13,8 +13,10 @@ import {
   readOpenAICodexRateLimits,
 } from './usage.ts'
 import type { OpenAICodexUsage } from './usage.ts'
+import type { OpenAICodexQuotaState } from './quota-state.ts'
 import {
   OPENAI_CODEX_AUTH_LOGIN_PATH,
+  OPENAI_CODEX_AUTH_CALLBACK_PATH,
   OPENAI_CODEX_AUTH_LOGOUT_PATH,
   OPENAI_CODEX_AUTH_STATUS_PATH,
   OPENAI_CODEX_AUTH_CANCEL_PATH,
@@ -26,12 +28,16 @@ import {
   normalizeTrustedOrigin,
 } from './trusted-origins.ts'
 import { FastModeRegistry, isFastModeSessionId } from './fast-mode.ts'
+import { ConversationSpeedRegistry, createConversationSpeedRegistry } from './conversation-speed.ts'
+import { OPENAI_CODEX_SPEED_MODE_PATH, isOpenAICodexSpeedMode } from './speed-mode-contract.ts'
 import { OPENAI_CODEX_FAST_MODE_PATH } from './fast-mode-paths.ts'
 import type { OpenAICodexProxyManager } from './provider-proxy.ts'
 import { publicAuthError as safeMessage } from './auth-error.ts'
+import { harnessHttpRejection } from './http-auth.ts'
 
 export {
   OPENAI_CODEX_AUTH_LOGIN_PATH,
+  OPENAI_CODEX_AUTH_CALLBACK_PATH,
   OPENAI_CODEX_AUTH_LOGOUT_PATH,
   OPENAI_CODEX_AUTH_STATUS_PATH,
   OPENAI_CODEX_AUTH_CANCEL_PATH,
@@ -67,6 +73,8 @@ export interface OpenAICodexWebAuthOptions {
   proxyManager?: OpenAICodexProxyManager | undefined
   /** Resolve the explicitly activated proxy for each operation. */
   resolveProxyUrl?: (() => string | undefined) | undefined
+  /** Shared server-owned quota state; UI never receives its account-bound routing fields. */
+  quotaState?: OpenAICodexQuotaState | undefined
 }
 
 /** Reject with the prompt's abort reason while browser callback owns completion. */
@@ -77,6 +85,36 @@ function waitForPromptAbort(prompt: AuthPrompt, operationSignal: AbortSignal): P
   return new Promise<string>((_resolve, reject) => {
     signal.addEventListener('abort', () => { reject(signal.reason) }, { once: true })
   })
+}
+
+const OAUTH_REDIRECT_URI = 'http://localhost:1455/auth/callback'
+
+interface PendingManualPrompt {
+  resolve(value: string): void
+  reject(error: unknown): void
+}
+
+/** Validate locally; never navigate to, fetch, or include the submitted URL in errors. */
+function validCallbackUrl(value: string, challenge: LoginChallenge): boolean {
+  // Do not allow URL parser normalization to turn a different redirect into the expected one.
+  if (value.split('?')[0] !== OAUTH_REDIRECT_URI || /[\s\\#]/u.test(value)) return false
+  try {
+    const callback = new URL(value)
+    const authorization = new URL(challenge.url)
+    const redirects = authorization.searchParams.getAll('redirect_uri')
+    const expectedStates = authorization.searchParams.getAll('state')
+    const codes = callback.searchParams.getAll('code')
+    const states = callback.searchParams.getAll('state')
+    const keys = [...callback.searchParams.keys()]
+    return new Set(keys).size === keys.length
+      && redirects.length === 1 && redirects[0] === OAUTH_REDIRECT_URI
+      && expectedStates.length === 1 && expectedStates[0]!.trim() !== ''
+      && codes.length === 1 && codes[0]!.trim() !== ''
+      && states.length === 1 && states[0]!.trim() !== '' && states[0] === expectedStates[0]
+      && !keys.some(key => key === 'error' || key.startsWith('error_'))
+  } catch {
+    return false
+  }
 }
 
 /** One lifecycle owner for the callback server, challenge, and public status. */
@@ -90,10 +128,13 @@ export class OpenAICodexWebAuth {
   private authorizationTimer: ReturnType<typeof setTimeout> | undefined
   private transition: Promise<void> | undefined
   private disposed = false
+  private pendingManualPrompt: PendingManualPrompt | undefined
+  private manualPromptClosed = false
   private readonly challengeTimeoutMs: number
   private readonly authorizationTimeoutMs: number
   private readonly proxyManager: OpenAICodexProxyManager | undefined
   private readonly resolveProxyUrl: () => string | undefined
+  private readonly quotaState: OpenAICodexQuotaState | undefined
 
   constructor(
     private readonly store: OpenAICodexCredentialStore,
@@ -103,6 +144,7 @@ export class OpenAICodexWebAuth {
     this.authorizationTimeoutMs = options.authorizationTimeoutMs ?? OPENAI_CODEX_AUTHORIZATION_TIMEOUT_MS
     this.proxyManager = options.proxyManager
     this.resolveProxyUrl = options.resolveProxyUrl ?? (() => undefined)
+    this.quotaState = options.quotaState
     if (!Number.isFinite(this.challengeTimeoutMs) || this.challengeTimeoutMs <= 0) {
       throw new TypeError('OpenAI Codex auth URL timeout must be a positive finite number')
     }
@@ -126,6 +168,38 @@ export class OpenAICodexWebAuth {
     if (this.challenge !== undefined) return this.challenge
     return new Promise<LoginChallenge>((resolve, reject) => {
       this.challengeWaiters.push({ resolve, reject })
+    })
+  }
+
+  /** Accept exactly once, without waiting for token exchange or quota retrieval. */
+  submitCallback(callbackUrl: string): 200 | 400 | 409 {
+    const pending = this.pendingManualPrompt
+    if (this.disposed || this.transition !== undefined || this.cancellation?.signal.aborted !== false
+      || pending === undefined || this.challenge === undefined) return 409
+    if (!validCallbackUrl(callbackUrl, this.challenge)) return 400
+    this.manualPromptClosed = true
+    pending.resolve(callbackUrl)
+    return 200
+  }
+
+  private waitForManualPrompt(prompt: AuthPrompt, operationSignal: AbortSignal): Promise<string> {
+    const signal = prompt.signal === undefined ? operationSignal : AbortSignal.any([prompt.signal, operationSignal])
+    if (signal.aborted) return Promise.reject(signal.reason)
+    if (this.cancellation?.signal !== operationSignal || this.pendingManualPrompt !== undefined || this.manualPromptClosed) {
+      return Promise.reject(new Error('OpenAI Codex manual callback is unavailable'))
+    }
+    return new Promise<string>((resolve, reject) => {
+      const clear = () => {
+        signal.removeEventListener('abort', abort)
+        if (this.pendingManualPrompt === pending) this.pendingManualPrompt = undefined
+      }
+      const pending: PendingManualPrompt = {
+        resolve: value => { clear(); resolve(value) },
+        reject: error => { clear(); reject(error) },
+      }
+      const abort = () => { this.manualPromptClosed = true; pending.reject(signal.reason) }
+      this.pendingManualPrompt = pending
+      signal.addEventListener('abort', abort, { once: true })
     })
   }
 
@@ -164,6 +238,7 @@ export class OpenAICodexWebAuth {
       this.challenge = undefined
       if (action === 'logout') {
         await logoutOpenAICodex(this.store)
+        this.quotaState?.invalidate()
         this.state = { status: 'signed-out' }
       } else if (action === 'cancel') {
         this.state = await this.readStoredStatus()
@@ -185,6 +260,7 @@ export class OpenAICodexWebAuth {
       await login?.catch(() => undefined)
       this.challenge = undefined
       await operation()
+      this.quotaState?.invalidate()
       result = await this.readStoredStatus()
       this.state = result
     })()
@@ -201,6 +277,7 @@ export class OpenAICodexWebAuth {
   private start(): void {
     const cancellation = new AbortController()
     this.cancellation = cancellation
+    this.manualPromptClosed = false
     this.challenge = undefined
     this.state = { status: 'signing-in' }
     this.challengeTimer = setTimeout(() => {
@@ -215,11 +292,18 @@ export class OpenAICodexWebAuth {
       signal: cancellation.signal,
       prompt: prompt => prompt.type === 'select'
         ? Promise.resolve('browser')
-        : waitForPromptAbort(prompt, cancellation.signal),
-      notify: event => { this.onEvent(event) },
+        : prompt.type === 'manual_code'
+          ? this.waitForManualPrompt(prompt, cancellation.signal)
+          : waitForPromptAbort(prompt, cancellation.signal),
+      notify: event => {
+        if (this.cancellation === cancellation && !cancellation.signal.aborted) this.onEvent(event)
+      },
     }, this.store)
     this.operation = (this.proxyManager?.run(this.resolveProxyUrl(), login) ?? login()).then(
       async () => {
+        this.quotaState?.invalidate()
+        this.manualPromptClosed = true
+        this.pendingManualPrompt?.reject(new Error('OpenAI Codex manual callback is unavailable'))
         if (this.challenge === undefined) {
           const error = new Error('OpenAI Codex sign-in finished without an authorization URL')
           this.rejectChallenge(error)
@@ -229,10 +313,13 @@ export class OpenAICodexWebAuth {
         this.state = await this.readStoredStatus()
       },
       async (error: unknown) => {
+        this.manualPromptClosed = true
+        this.pendingManualPrompt?.reject(new Error('OpenAI Codex manual callback is unavailable'))
         this.rejectChallenge(error)
         this.state = await this.statusAfterLoginFailure(error)
       },
     ).finally(() => {
+      this.pendingManualPrompt?.reject(new Error('OpenAI Codex manual callback is unavailable'))
       this.clearChallengeTimer()
       clearTimeout(this.authorizationTimer)
       this.authorizationTimer = undefined
@@ -271,7 +358,9 @@ export class OpenAICodexWebAuth {
       const readUsage = () => readOpenAICodexRateLimits(credentials)
       return {
         status: 'signed-in',
-        usage: await (this.proxyManager?.run(this.resolveProxyUrl(), readUsage) ?? readUsage()),
+        usage: this.quotaState === undefined
+          ? await (this.proxyManager?.run(this.resolveProxyUrl(), readUsage) ?? readUsage())
+          : (await this.quotaState.read(credentials)).usage,
       }
     } catch (error: unknown) {
       if (isOpenAICodexReauthRequiredError(error)) {
@@ -530,133 +619,215 @@ export function registerOpenAICodexAuthRoutes(
   proxyManager?: OpenAICodexProxyManager,
   resolveProxyUrl?: () => string | undefined,
   authorizationTimeoutMs?: number,
+  quotaState?: OpenAICodexQuotaState,
 ): void {
-  const auth = new OpenAICodexWebAuth(store, { proxyManager, resolveProxyUrl, authorizationTimeoutMs })
   const storedFilename = (store as OpenAICodexCredentialStore & { filename?: unknown }).filename
-  const fastMode = fastModeOverride ?? new FastModeRegistry()
+  const fastMode = fastModeOverride ?? createConversationSpeedRegistry(ctx)
   const trustedOrigins = trustedOriginsOverride ?? (typeof storedFilename === 'string'
     ? new OpenAICodexTrustedOriginsStore(join(dirname(storedFilename), OPENAI_CODEX_TRUSTED_ORIGINS_FILENAME))
     : new OpenAICodexTrustedOriginsStore())
-  ctx.effect(() => {
-    const authorize = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
+  ctx.effect(function* () {
+    const auth = new OpenAICodexWebAuth(store, { proxyManager, resolveProxyUrl, authorizationTimeoutMs, quotaState })
+    // Cordis collects each yield immediately and disposes in reverse order, including on setup failure.
+    yield () => auth.dispose()
+    const authorize = async (req: IncomingMessage, res: ServerResponse, peer: unknown): Promise<boolean> => {
+      const rejection = harnessHttpRejection(ctx, req, peer)
+      if (rejection !== undefined) {
+        json(res, rejection.status, { error: rejection.error })
+        return false
+      }
       const decision = await trustedRequestDecision(req, trustedOrigins)
       if (decision.trusted) return true
       json(res, 403, { error: decision.error })
       return false
     }
-    const routes = [
-      ctx.webServer.register({
-        kind: 'exact',
-        path: OPENAI_CODEX_AUTH_STATUS_PATH,
-        handler: async (req, res) => {
-          if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
-          if (!await authorize(req, res)) return
-          const snapshot = await store.captureActiveAccount()
-          const [status, accounts] = await Promise.all([auth.status(snapshot), snapshot.accounts()])
-          json(res, 200, { ...status, accounts })
-        },
-      }),
-      ctx.webServer.register({
-        kind: 'exact',
-        path: OPENAI_CODEX_AUTH_LOGIN_PATH,
-        handler: async (req, res) => {
-          if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-          if (!await authorize(req, res)) return
-          try {
-            json(res, 200, await auth.signIn())
-          } catch (error: unknown) {
-            json(res, 500, { error: safeMessage(error) })
+    yield ctx.webServer.register({
+      kind: 'exact',
+      path: OPENAI_CODEX_AUTH_STATUS_PATH,
+      handler: async (req, res, peer?: unknown) => {
+        if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+        if (!await authorize(req, res, peer)) return
+        const snapshot = await store.captureActiveAccount()
+        const [status, accounts] = await Promise.all([auth.status(snapshot), snapshot.accounts()])
+        json(res, 200, { ...status, accounts })
+      },
+    })
+    yield ctx.webServer.register({
+      kind: 'exact',
+      path: OPENAI_CODEX_AUTH_LOGIN_PATH,
+      handler: async (req, res, peer?: unknown) => {
+        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (!await authorize(req, res, peer)) return
+        try {
+          if (fastMode instanceof ConversationSpeedRegistry) fastMode.invalidateAccountSelections()
+          json(res, 200, await auth.signIn())
+        } catch (error: unknown) {
+          json(res, 500, { error: safeMessage(error) })
+        }
+      },
+    })
+    yield ctx.webServer.register({
+      kind: 'exact',
+      path: OPENAI_CODEX_AUTH_CALLBACK_PATH,
+      handler: async (req, res, peer?: unknown) => {
+        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (!await authorize(req, res, peer)) return
+        const type = header(req, 'content-type')
+        if (type === undefined || !/^application\/json(?:\s*;|$)/iu.test(type.trim())) {
+          return json(res, 415, { error: 'unsupported content type' })
+        }
+        try {
+          const raw = await readFastModeBody(req)
+          if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return json(res, 400, { error: 'invalid input' })
+          const body = raw as Record<string, unknown>
+          if (Object.keys(body).length !== 1 || typeof body['callbackUrl'] !== 'string') {
+            return json(res, 400, { error: 'invalid input' })
           }
-        },
-      }),
-      ctx.webServer.register({
-        kind: 'exact',
-        path: OPENAI_CODEX_AUTH_CANCEL_PATH,
-        handler: async (req, res) => {
-          if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-          if (!await authorize(req, res)) return
-          try {
-            await auth.cancel()
-            json(res, 200, await auth.status())
-          } catch (error: unknown) {
-            json(res, 500, { error: safeMessage(error) })
-          }
-        },
-      }),
-      ctx.webServer.register({
-        kind: 'exact',
-        path: OPENAI_CODEX_AUTH_LOGOUT_PATH,
-        handler: async (req, res) => {
-          if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-          if (!await authorize(req, res)) return
-          try {
-            await auth.signOut()
-            json(res, 200, { ok: true })
-          } catch (error: unknown) {
-            json(res, 500, { error: safeMessage(error) })
-          }
-        },
-      }),
-      ctx.webServer.register({
-        kind: 'exact',
-        path: OPENAI_CODEX_AUTH_ACCOUNTS_PATH,
-        handler: async (req, res) => {
-          if (req.method !== 'GET' && req.method !== 'POST' && req.method !== 'DELETE') {
-            return json(res, 405, { error: 'method not allowed' })
-          }
-          if (!await authorize(req, res)) return
-          if (req.method === 'GET') return json(res, 200, { accounts: await store.accounts() })
-          const type = header(req, 'content-type')
-          if (type === undefined || !/^application\/json(?:\s*;|$)/iu.test(type.trim())) {
-            return json(res, 415, { error: 'unsupported content type' })
-          }
-          try {
-            const raw = await readFastModeBody(req)
-            if (req.method === 'POST') {
-              const body = activateAccountBody(raw)
-              if (body === undefined) return json(res, 400, { error: 'invalid input' })
-              return json(res, 200, await auth.activateAccount(body.accountKey))
-            }
-            const body = removeAccountBody(raw)
+          const status = auth.submitCallback(body['callbackUrl'])
+          return json(res, status, status === 200 ? { ok: true } : {
+            error: status === 409 ? 'manual callback unavailable' : 'invalid callback URL',
+          })
+        } catch (error: unknown) {
+          return json(res, error instanceof RangeError ? 413 : 400, {
+            error: error instanceof RangeError ? 'request body too large' : 'invalid input',
+          })
+        }
+      },
+    })
+    yield ctx.webServer.register({
+      kind: 'exact',
+      path: OPENAI_CODEX_AUTH_CANCEL_PATH,
+      handler: async (req, res, peer?: unknown) => {
+        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (!await authorize(req, res, peer)) return
+        try {
+          await auth.cancel()
+          json(res, 200, await auth.status())
+        } catch (error: unknown) {
+          json(res, 500, { error: safeMessage(error) })
+        }
+      },
+    })
+    yield ctx.webServer.register({
+      kind: 'exact',
+      path: OPENAI_CODEX_AUTH_LOGOUT_PATH,
+      handler: async (req, res, peer?: unknown) => {
+        if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (!await authorize(req, res, peer)) return
+        try {
+          if (fastMode instanceof ConversationSpeedRegistry) fastMode.invalidateAccountSelections()
+          await auth.signOut()
+          json(res, 200, { ok: true })
+        } catch (error: unknown) {
+          json(res, 500, { error: safeMessage(error) })
+        }
+      },
+    })
+    yield ctx.webServer.register({
+      kind: 'exact',
+      path: OPENAI_CODEX_AUTH_ACCOUNTS_PATH,
+      handler: async (req, res, peer?: unknown) => {
+        if (req.method !== 'GET' && req.method !== 'POST' && req.method !== 'DELETE') {
+          return json(res, 405, { error: 'method not allowed' })
+        }
+        if (!await authorize(req, res, peer)) return
+        if (req.method === 'GET') return json(res, 200, { accounts: await store.accounts() })
+        const type = header(req, 'content-type')
+        if (type === undefined || !/^application\/json(?:\s*;|$)/iu.test(type.trim())) {
+          return json(res, 415, { error: 'unsupported content type' })
+        }
+        try {
+          const raw = await readFastModeBody(req)
+          if (req.method === 'POST') {
+            const body = activateAccountBody(raw)
             if (body === undefined) return json(res, 400, { error: 'invalid input' })
-            return json(res, 200, await auth.removeAccount(body.accountKey, body.replacementAccountKey))
-          } catch (error: unknown) {
-            if (error instanceof RangeError) return json(res, 413, { error: 'request body too large' })
-            if (error instanceof TypeError) return json(res, 400, { error: 'invalid input' })
-            const mapped = accountMutationError(error)
-            return json(res, mapped.status, { error: mapped.error })
+            if (fastMode instanceof ConversationSpeedRegistry) fastMode.invalidateAccountSelections()
+            return json(res, 200, await auth.activateAccount(body.accountKey))
           }
-        },
-      }),
-      ctx.webServer.register({
-        kind: 'exact',
-        path: OPENAI_CODEX_FAST_MODE_PATH,
-        handler: async (req, res) => {
-          if (req.method !== 'GET' && req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-          if (!await authorize(req, res)) return
+          const body = removeAccountBody(raw)
+          if (body === undefined) return json(res, 400, { error: 'invalid input' })
+          if (fastMode instanceof ConversationSpeedRegistry) fastMode.invalidateAccountSelections()
+          return json(res, 200, await auth.removeAccount(body.accountKey, body.replacementAccountKey))
+        } catch (error: unknown) {
+          if (error instanceof RangeError) return json(res, 413, { error: 'request body too large' })
+          if (error instanceof TypeError) return json(res, 400, { error: 'invalid input' })
+          const mapped = accountMutationError(error)
+          return json(res, mapped.status, { error: mapped.error })
+        }
+      },
+    })
+    yield ctx.webServer.register({
+      kind: 'exact',
+      path: OPENAI_CODEX_FAST_MODE_PATH,
+      handler: async (req, res, peer?: unknown) => {
+        if (req.method !== 'GET' && req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (!await authorize(req, res, peer)) return
+        if (req.method === 'GET') {
+          const sessionId = fastModeSessionIdFromQuery(req)
+          if (sessionId === undefined) return json(res, 400, { error: 'invalid input' })
+          if (fastMode instanceof ConversationSpeedRegistry && fastMode.isUltrafastSelected(sessionId)) {
+            return json(res, 409, { error: 'use the conversation speed control for Ultrafast' })
+          }
+          return json(res, 200, { enabled: fastMode.isEnabled(sessionId) })
+        }
+        const type = header(req, 'content-type')
+        if (type === undefined || !/^application\/json(?:\s*;|$)/iu.test(type.trim())) {
+          return json(res, 415, { error: 'unsupported content type' })
+        }
+        try {
+          const body = fastModeBody(await readFastModeBody(req))
+          if (body === undefined) return json(res, 400, { error: 'invalid input' })
+          fastMode.set(body.sessionId, body.enabled)
+          return json(res, 200, { enabled: fastMode.isEnabled(body.sessionId) })
+        } catch (error: unknown) {
+          return json(res, error instanceof RangeError ? 413 : 400, { error: error instanceof RangeError ? 'request body too large' : 'invalid input' })
+        }
+      },
+    })
+    yield ctx.webServer.register({
+      kind: 'exact',
+      path: OPENAI_CODEX_SPEED_MODE_PATH,
+      handler: async (req, res, peer?: unknown) => {
+        if (req.method !== 'GET' && req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+        if (!await authorize(req, res, peer)) return
+        if (!(fastMode instanceof ConversationSpeedRegistry)) return json(res, 503, { error: 'speed selection unavailable' })
+        const scoped = async (sessionId: string, model: string) => ({
+          workspace: fastMode.workspaceFor(sessionId), accountKey: (await store.accounts()).find(account => account.active)?.accountKey,
+          provider: 'openai-codex', model,
+        })
+        const modelId = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= 256
+        const generationId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,80}$/u.test(value)
+        try {
           if (req.method === 'GET') {
             const sessionId = fastModeSessionIdFromQuery(req)
-            if (sessionId === undefined) return json(res, 400, { error: 'invalid input' })
-            return json(res, 200, { enabled: fastMode.isEnabled(sessionId) })
+            const models = new URL(req.url ?? '', 'http://dsh.invalid').searchParams.getAll('model')
+            if (sessionId === undefined || models.length !== 1 || !modelId(models[0])) return json(res, 400, { error: 'invalid input' })
+            return json(res, 200, fastMode.readSpeed(sessionId, await scoped(sessionId, models[0])))
           }
-          const type = header(req, 'content-type')
-          if (type === undefined || !/^application\/json(?:\s*;|$)/iu.test(type.trim())) {
-            return json(res, 415, { error: 'unsupported content type' })
+          const contentType = header(req, 'content-type')
+          if (contentType === undefined || !/^application\/json(?:\s*;|$)/iu.test(contentType.trim())) return json(res, 415, { error: 'unsupported content type' })
+          const raw = await readFastModeBody(req)
+          if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return json(res, 400, { error: 'invalid input' })
+          const body = raw as Record<string, unknown>
+          const sessionId = body['sessionId'], generation = body['generation']
+          if (!isFastModeSessionId(sessionId) || !generationId(generation)) return json(res, 400, { error: 'invalid input' })
+          const mode = body['mode'], model = body['model'], revision = body['revision']
+          if (Object.keys(body).sort().join(',') !== 'generation,mode,model,revision,sessionId'
+            || !modelId(model) || !isOpenAICodexSpeedMode(mode) || !Number.isSafeInteger(revision) || Number(revision) < 0) {
+            return json(res, 400, { error: 'invalid input' })
           }
-          try {
-            const body = fastModeBody(await readFastModeBody(req))
-            if (body === undefined) return json(res, 400, { error: 'invalid input' })
-            fastMode.set(body.sessionId, body.enabled)
-            return json(res, 200, { enabled: fastMode.isEnabled(body.sessionId) })
-          } catch (error: unknown) {
-            return json(res, error instanceof RangeError ? 413 : 400, { error: error instanceof RangeError ? 'request body too large' : 'invalid input' })
+          return json(res, 200, fastMode.selectSpeed(sessionId, await scoped(sessionId, model), generation, Number(revision), mode))
+        } catch (error: unknown) {
+          if (error instanceof RangeError) return json(res, 413, { error: 'request body too large' })
+          if (error instanceof TypeError) {
+            const code = error.message
+            if (['SPEED_SELECTION_STALE', 'ULTRAFAST_SIGN_IN_REQUIRED', 'ULTRAFAST_SELECTION_UNAVAILABLE'].includes(code)) return json(res, 409, { error: code })
+            if (code === 'ULTRAFAST_MODEL_UNSUPPORTED') return json(res, 400, { error: code })
+            return json(res, 400, { error: 'invalid input' })
           }
-        },
-      }),
-    ]
-    return async () => {
-      for (const dispose of routes) dispose()
-      await auth.dispose()
-    }
+          return json(res, 503, { error: 'speed selection unavailable' })
+        }
+      },
+    })
   }, 'dsh-codex-connect: Web OAuth routes')
 }

@@ -1,212 +1,48 @@
-import { readFile } from 'node:fs/promises'
-import { dirname, join, parse as parsePath } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { readDshInstallationMetadata, readPluginDependencyVersion } from './installation-metadata.ts'
+import { COMPATIBILITY_PACKAGES, evaluateCompatibility, PI_AI_PACKAGE } from './compatibility-policy.ts'
+import type { CompatibilityEvaluationInput, CompatibilityPackageName, CompatibilityReport } from './compatibility-policy.ts'
 
-export const COMPATIBILITY_SCHEMA_VERSION = 1 as const
-export const SUPPORTED_NODE_RANGE = '^22.19.0 || >=24.0.0'
-export const SUPPORTED_DSH_PLUGIN_API_VERSION = '0.1.2-rc.1'
-export const SUPPORTED_PI_AI_RANGE = '^0.84.2'
-export const PI_AI_PACKAGE = '@earendil-works/pi-ai'
-
-export const DSH_PLUGIN_API_PACKAGES = [
-  '@deepseek-ai/dsh-agent',
-  '@deepseek-ai/dsh-atomic-write',
-  '@deepseek-ai/dsh-attachment',
-  '@deepseek-ai/dsh-home-paths',
-  '@deepseek-ai/dsh-host-webserver',
-  '@deepseek-ai/dsh-invariants',
-  '@deepseek-ai/dsh-llm',
-  '@deepseek-ai/dsh-llm-pi-ai',
-  '@deepseek-ai/dsh-fs',
-  '@deepseek-ai/dsh-session',
-  '@deepseek-ai/dsh-settings',
-  '@deepseek-ai/dsh-tools',
-  '@deepseek-ai/dsh-util-values',
-  '@deepseek-ai/dsh-web',
-] as const
-
-export const COMPATIBILITY_PACKAGES = [
-  '@deepseek-ai/dsh-llm',
-  '@deepseek-ai/dsh-llm-pi-ai',
-  PI_AI_PACKAGE,
-] as const
-
-export type CompatibilityPackageName = (typeof COMPATIBILITY_PACKAGES)[number]
-export type CompatibilityStatus = 'compatible' | 'incompatible' | 'unknown'
-
-export interface CompatibilityEntry {
-  supported: string
-  installed: string | null
-  status: CompatibilityStatus
-}
-
-export interface CompatibilityReport {
-  schemaVersion: typeof COMPATIBILITY_SCHEMA_VERSION
-  status: CompatibilityStatus
-  node: CompatibilityEntry
-  packages: Record<CompatibilityPackageName, CompatibilityEntry>
-}
-
-export interface CompatibilityEvaluationInput {
-  /** Node version to evaluate; defaults to the running process in detectCompatibility. */
-  nodeVersion?: string | null
-  /** Alias accepted by callers that already group installed values. */
-  node?: string | null
-  /** Installed package versions keyed by package name. */
-  packageVersions?: Partial<Record<CompatibilityPackageName, string | null | undefined>>
-  /** Alias accepted by callers that already group installed values. */
-  packages?: Partial<Record<CompatibilityPackageName, string | null | undefined>>
-  /** Nested installed values are useful when feeding a captured diagnostic fixture. */
-  installed?: {
-    node?: string | null
-    packages?: Partial<Record<CompatibilityPackageName, string | null | undefined>>
-  }
-}
+// Preserve the existing public module while keeping browser policy Node-free.
+export * from './compatibility-policy.ts'
 
 export interface CompatibilityDetectionOptions extends CompatibilityEvaluationInput {
   /** Test seam for package metadata resolution; no package paths are returned. */
   readPackageVersion?: (name: CompatibilityPackageName) => string | null | undefined | Promise<string | null | undefined>
+  /** Explicit package.json selecting DSH installation metadata, not proof of a running Host. */
+  installAnchor?: string
+  /** Isolated fixture seam; production reads only this plugin's known manifest location. */
+  pluginManifestPath?: string
 }
 
-/** Public contract data mirrored by compatibility.json without importing JSON at runtime. */
-export const COMPATIBILITY_CONTRACT = {
-  schemaVersion: COMPATIBILITY_SCHEMA_VERSION,
-  engines: { node: SUPPORTED_NODE_RANGE },
-  dshPluginApi: {
-    version: SUPPORTED_DSH_PLUGIN_API_VERSION,
-    packages: DSH_PLUGIN_API_PACKAGES,
-  },
-  piAi: { package: PI_AI_PACKAGE, version: SUPPORTED_PI_AI_RANGE },
-} as const
-
-interface PackageJson {
-  name?: unknown
-  version?: unknown
+/** Read selected installation metadata without loading peers or returning paths. */
+export async function readInstalledPackageVersion(name: string, installAnchor?: string): Promise<string | undefined> {
+  if (installAnchor === undefined) return readPluginDependencyVersion(name)
+  const metadata = await readDshInstallationMetadata(installAnchor)
+  return metadata?.packageVersions[name as Exclude<CompatibilityPackageName, typeof PI_AI_PACKAGE>]
 }
 
-const PACKAGE_JSON_SEARCH_DEPTH = 8
-
-function compareVersion(left: string, right: string): CompatibilityStatus {
-  return left === right ? 'compatible' : 'incompatible'
-}
-
-function piAiVersionStatus(value: string): CompatibilityStatus {
-  const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(value.trim())
-  if (match === null) return 'incompatible'
-  const major = Number(match[1])
-  const minor = Number(match[2])
-  const patch = Number(match[3])
-  return major === 0 && minor === 84 && patch >= 2 ? 'compatible' : 'incompatible'
-}
-
-function parseNodeVersion(value: string): [number, number, number] | undefined {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$/u.exec(value.trim())
-  if (match === null) return undefined
-  const major = Number(match[1])
-  const minor = Number(match[2])
-  const patch = Number(match[3])
-  if (![major, minor, patch].every(Number.isSafeInteger)) return undefined
-  return [major, minor, patch]
-}
-
-function nodeStatus(value: string | null | undefined): CompatibilityStatus {
-  if (value === undefined || value === null || value.trim() === '') return 'unknown'
-  const parsed = parseNodeVersion(value)
-  if (parsed === undefined) return 'unknown'
-  const [major, minor, patch] = parsed
-  if (major === 22) return minor > 19 || (minor === 19 && patch >= 0) ? 'compatible' : 'incompatible'
-  return major >= 24 ? 'compatible' : 'incompatible'
-}
-
-function packageEntry(
-  supported: string,
-  installed: string | null | undefined,
-  status: (value: string) => CompatibilityStatus = value => compareVersion(value, supported),
-): CompatibilityEntry {
-  return {
-    supported,
-    installed: installed ?? null,
-    status: installed === undefined || installed === null || installed === ''
-      ? 'unknown'
-      : status(installed),
-  }
-}
-
-function nodeEntry(installed: string | null | undefined): CompatibilityEntry {
-  return {
-    supported: SUPPORTED_NODE_RANGE,
-    installed: installed ?? null,
-    status: nodeStatus(installed),
-  }
-}
-
-function aggregateStatus(entries: readonly CompatibilityEntry[]): CompatibilityStatus {
-  if (entries.some(entry => entry.status === 'incompatible')) return 'incompatible'
-  if (entries.some(entry => entry.status === 'unknown')) return 'unknown'
-  return 'compatible'
-}
-
-/** Evaluate a captured set of versions without touching the filesystem. */
-export function evaluateCompatibility(input: CompatibilityEvaluationInput = {}): CompatibilityReport {
-  const installedNode = input.nodeVersion ?? input.node ?? input.installed?.node
-  const suppliedPackages = input.packageVersions ?? input.packages ?? input.installed?.packages ?? {}
-  const packages = {
-    '@deepseek-ai/dsh-llm': packageEntry(SUPPORTED_DSH_PLUGIN_API_VERSION, suppliedPackages['@deepseek-ai/dsh-llm']),
-    '@deepseek-ai/dsh-llm-pi-ai': packageEntry(SUPPORTED_DSH_PLUGIN_API_VERSION, suppliedPackages['@deepseek-ai/dsh-llm-pi-ai']),
-    [PI_AI_PACKAGE]: packageEntry(SUPPORTED_PI_AI_RANGE, suppliedPackages[PI_AI_PACKAGE], piAiVersionStatus),
-  } as Record<CompatibilityPackageName, CompatibilityEntry>
-  const node = nodeEntry(installedNode)
-  return {
-    schemaVersion: COMPATIBILITY_SCHEMA_VERSION,
-    status: aggregateStatus([node, ...Object.values(packages)]),
-    node,
-    packages,
-  }
-}
-
-/** Alias for callers that prefer assessment terminology. */
-export const assessCompatibility = evaluateCompatibility
-
-/**
- * Resolve installed package metadata without returning a filesystem path.
- * @param name - package to resolve from this plugin installation.
- * @returns its version, or undefined when metadata cannot be read.
- */
-export async function readInstalledPackageVersion(name: string): Promise<string | undefined> {
-  let entry: string
-  try {
-    const resolved = import.meta.resolve(name)
-    if (!resolved.startsWith('file:')) return undefined
-    entry = fileURLToPath(resolved)
-  } catch {
-    return undefined
-  }
-  let directory = dirname(entry)
-  for (let depth = 0; depth < PACKAGE_JSON_SEARCH_DEPTH; depth += 1) {
-    const candidate = join(directory, 'package.json')
-    try {
-      const parsed = JSON.parse(await readFile(candidate, 'utf8')) as PackageJson
-      if (parsed.name === name && typeof parsed.version === 'string') return parsed.version
-    } catch {
-      // A package can have an unreadable or unrelated parent manifest. Keep the
-      // search bounded and report unknown rather than exposing filesystem detail.
-    }
-    const parent = parsePath(directory).root === directory ? directory : dirname(directory)
-    if (parent === directory) break
-    directory = parent
-  }
-  return undefined
-}
-
-/** Read installed package metadata and return only versions and statuses. */
+/** Read bounded metadata; an invalid explicit anchor never falls back to local peers. */
 export async function detectCompatibility(options: CompatibilityDetectionOptions = {}): Promise<CompatibilityReport> {
-  const readVersion = options.readPackageVersion ?? readInstalledPackageVersion
-  const packageVersions = options.packageVersions ?? options.packages ?? options.installed?.packages
-  const resolvedPackages = packageVersions === undefined
-    ? Object.fromEntries(await Promise.all(COMPATIBILITY_PACKAGES.map(async name => [name, await readVersion(name)] as const)))
-    : packageVersions
-  return evaluateCompatibility({
+  const suppliedPackages = options.packageVersions ?? options.packages ?? options.installed?.packages
+  let packageVersions = suppliedPackages
+  let anchoredRootMismatch = false
+  if (packageVersions === undefined) {
+    const installation = options.installAnchor === undefined || options.readPackageVersion !== undefined
+      ? undefined : await readDshInstallationMetadata(options.installAnchor)
+    anchoredRootMismatch = installation !== undefined && installation.currentDshVersion === undefined
+    const readVersion = options.readPackageVersion ?? ((name: CompatibilityPackageName) => {
+      // pi-ai belongs to this plugin, never to the independently selected Host.
+      if (name === PI_AI_PACKAGE || options.installAnchor === undefined) {
+        return readPluginDependencyVersion(name, options.pluginManifestPath)
+      }
+      return installation?.packageVersions[name]
+    })
+    packageVersions = Object.fromEntries(await Promise.all(COMPATIBILITY_PACKAGES.map(async name => [name, await readVersion(name)] as const)))
+  }
+  const report = evaluateCompatibility({
     nodeVersion: options.nodeVersion ?? options.node ?? options.installed?.node ?? process.version,
-    packageVersions: resolvedPackages,
+    packageVersions,
   })
+  return anchoredRootMismatch && (report.status === 'compatible' || report.status === 'unverified-in-range')
+    ? { ...report, status: 'unverified' } : report
 }

@@ -21,12 +21,19 @@ const CLIENT_EXTERNALS = [
   '@deepseek-ai/dsh-client-ui-settings/client',
 ] as const
 
+// Remove semver's source-coverage marker before it creates trailing whitespace in bundled output.
+const semverCoverageComment = {
+  name: 'strip-semver-coverage-comment',
+  transform(code: string, id: string) {
+    if (!/[\\/]semver[\\/]internal[\\/]constants\.js$/u.test(id)) return
+    return code.replace('/* istanbul ignore next */ ', '')
+  },
+}
+
 export default [
   {
     entry: {
       index: 'src/index.ts',
-      invariant: 'src/invariant.ts',
-      bin: 'src/bin.ts',
     },
     outDir: 'lib',
     format: ['esm'],
@@ -38,7 +45,7 @@ export default [
     // Keep dispatcher preservation ahead of external providers' initialization.
     outputOptions: {
       codeSplitting: {
-        groups: [{ name: 'undici-runtime', test: /\/src\/undici-runtime\.ts$/u }],
+        groups: [{ name: 'undici-runtime', test: /[\\/]src[\\/]undici-runtime\.ts$/u }],
       },
     },
     define: {
@@ -53,7 +60,6 @@ export default [
         '@deepseek-ai/dsh-attachment',
         '@deepseek-ai/dsh-fs',
         '@deepseek-ai/dsh-host-webserver',
-        '@deepseek-ai/dsh-invariants',
         '@deepseek-ai/dsh-llm',
         '@deepseek-ai/dsh-llm-pi-ai',
         '@deepseek-ai/dsh-session',
@@ -64,13 +70,29 @@ export default [
     },
   },
   {
+    entry: { bin: 'src/bin.ts' },
+    outDir: 'lib',
+    format: ['esm'],
+    platform: 'node',
+    target: 'es2024',
+    fixedExtension: false,
+    dts: false,
+    clean: false,
+    plugins: [semverCoverageComment],
+    deps: { alwaysBundle: [/.*/u] },
+    define: {
+      __CODEX_CONNECT_VERSION__: JSON.stringify(PACKAGE_VERSION),
+    },
+  },
+  {
     entry: { client: 'src/client/index.tsx' },
     outDir: 'lib',
     format: 'cjs',
     platform: 'browser',
     dts: false,
     clean: false,
-    deps: { neverBundle: [...CLIENT_EXTERNALS] },
+    plugins: [semverCoverageComment],
+    deps: { neverBundle: [...CLIENT_EXTERNALS], alwaysBundle: ['semver'] },
     define: {
       'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV ?? 'production'),
       __CODEX_CONNECT_VERSION__: JSON.stringify(PACKAGE_VERSION),

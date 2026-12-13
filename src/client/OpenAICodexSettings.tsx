@@ -2,15 +2,17 @@
 
 import { useCallback, useEffect, useState, useSyncExternalStore, useId } from 'react'
 import type { CSSProperties } from 'react'
-import type { SettingsScope } from '@deepseek-ai/dsh-client-ui-settings/client'
+import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { OpenAICodexUsage } from '../usage.ts'
 import type { OpenAICodexSettingsConfig } from '../settings-contract.ts'
 import { OpenAICodexAccountStore } from './account-store.ts'
+import { isOfficialDesktopShell } from './browser-launch.ts'
 import type { AccountStatus, AccountSnapshot } from './account-store.ts'
 import type { OpenAICodexSettingsKey } from './locales.ts'
 import { OpenAICodexConfiguration } from './OpenAICodexConfiguration.tsx'
 import type { OpenAICodexSettingsModule } from './OpenAICodexConfiguration.tsx'
 import { OpenAICodexUpdateSettings } from './OpenAICodexUpdateNotice.tsx'
+import { OpenAICodexRuntimeIdentity } from './OpenAICodexRuntimeIdentity.tsx'
 import type { OpenAICodexUpdateStore } from './update-store.ts'
 
 /** Dependencies injected by the browser plugin entry. */
@@ -18,7 +20,7 @@ export interface OpenAICodexSettingsInjected {
   /** Localized page copy. */
   t: (key: OpenAICodexSettingsKey, params?: Record<string, unknown>) => string
   /** Host-owned optional capability settings. */
-  configScope: SettingsScope<OpenAICodexSettingsConfig>
+  configScope: ConfigForm<OpenAICodexSettingsConfig>
   /** Shared browser update state used by the global overlay and this card. */
   updater?: OpenAICodexUpdateStore
   /** Shared across Models and Plugin settings by the browser-plugin owner. */
@@ -192,6 +194,7 @@ export function dotStyle(status: AccountStatus['status']): CSSProperties {
 
 /** Non-sensitive account state label for either settings presentation. */
 export function accountStatusLabel(status: AccountStatus['status'], t: OpenAICodexSettingsInjected['t']): string {
+  if (status === 'remote-web-origin-not-trusted' && isOfficialDesktopShell()) return t('desktopOriginTitle')
   const keys = {
     'signed-in': 'signedIn', loading: 'loadingAccount', 'signing-in': 'signingIn',
     'reauth-required': 'reauthRequired', 'remote-web-origin-not-trusted': 'remoteOriginTitle',
@@ -332,17 +335,51 @@ export function AccountManager({ t, store, snapshot, quotaExpanded, quotaControl
   </div>
 }
 
+/** Mounted only for an idle pending authorization; disclosure and secrets stay local. */
+function ManualCallbackForm({ t, store }: { t: OpenAICodexSettingsInjected['t']; store: OpenAICodexAccountStore }) {
+  const [expanded, setExpanded] = useState(false)
+  const [callbackUrl, setCallbackUrl] = useState('')
+  const id = useId()
+  return <>
+    <button type="button" style={buttonStyle} aria-expanded={expanded} aria-controls={id}
+      onClick={() => { setCallbackUrl(''); setExpanded(!expanded) }}>{t('manualCallbackToggle')}</button>
+    {expanded ? <form id={id} autoComplete="off" style={{ display: 'flex', flexDirection: 'column', flexBasis: '100%', minWidth: 0, gap: 10 }}
+      onSubmit={event => {
+        event.preventDefault()
+        if (!callbackUrl.trim() || store.getSnapshot().busy) return
+        void store.submitCallback(callbackUrl)
+        setCallbackUrl('')
+        setExpanded(false)
+      }}>
+      <p id={`${id}-help`} style={bodyStyle}>{t('manualCallbackHelp')}</p>
+      <p style={bodyStyle}>{t('manualCallbackPrivacy')}</p>
+      <label htmlFor={`${id}-input`} style={bodyStyle}>{t('manualCallbackLabel')}</label>
+      <input id={`${id}-input`} type="text" value={callbackUrl} autoComplete="off" spellCheck={false}
+        autoCapitalize="none" aria-describedby={`${id}-help`}
+        style={{ ...buttonStyle, width: '100%', borderRadius: 8, cursor: 'text' }}
+        onChange={event => { setCallbackUrl(event.target.value) }} />
+      <div style={rowStyle}>
+        <button type="submit" style={primaryButtonStyle} disabled={!callbackUrl.trim()}>{t('manualCallbackSubmit')}</button>
+        <button type="button" style={buttonStyle} onClick={() => { setCallbackUrl(''); setExpanded(false) }}>{t('cancel')}</button>
+      </div>
+    </form> : null}
+  </>
+}
+
 /** Recovery links, errors and trusted-origin guidance in either account entry. */
-export function AccountFeedback({ t, snapshot }: {
+export function AccountFeedback({ t, snapshot, store }: {
   t: OpenAICodexSettingsInjected['t']
   snapshot: AccountSnapshot
+  store: OpenAICodexAccountStore
 }) {
   const { status, loginUrl, operationError } = snapshot
   const [copied, setCopied] = useState(false)
   const [copyFailed, setCopyFailed] = useState(false)
-  const trustedOriginCommand = `dsh plugin --profile web exec dsh-codex-connect trust-origin ${window.location.origin}`
+  const desktop = isOfficialDesktopShell()
+  const trustedOriginCommand = desktop ? undefined : `dsh plugin --profile web exec dsh-codex-connect trust-origin ${window.location.origin}`
 
   const copyTrustedOriginCommand = async (): Promise<void> => {
+    if (trustedOriginCommand === undefined) return
     setCopyFailed(false)
     try {
       if (navigator.clipboard?.writeText === undefined) throw new Error('clipboard unavailable')
@@ -354,34 +391,42 @@ export function AccountFeedback({ t, snapshot }: {
   }
 
   return <>
-    {loginUrl === undefined ? null : (
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 10 }}>
-        <p style={bodyStyle}>{t('authorizationHelp')}</p>
-        <a
+    {loginUrl === undefined ? null : <p style={bodyStyle}>{t('authorizationHelp')}</p>}
+    {loginUrl !== undefined || snapshot.operation.kind === 'waiting-authorization' && !snapshot.busy ? (
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
+        {loginUrl === undefined ? null : <a
           href={loginUrl}
           target="_blank"
           rel="noopener noreferrer"
           style={{ ...primaryButtonStyle, display: 'inline-flex', alignItems: 'center', textDecoration: 'none' }}
         >
           {t('openLoginInBrowser')}
-        </a>
+        </a>}
+        {snapshot.operation.kind === 'waiting-authorization' && !snapshot.busy
+          ? <ManualCallbackForm key={snapshot.authorizationRevision ?? 0} t={t} store={store} /> : null}
       </div>
-    )}
+    ) : null}
+    {snapshot.callbackFeedback === undefined ? null : <p role="status"
+      style={snapshot.callbackFeedback === 'callbackAccepted' || snapshot.callbackFeedback === 'callbackUnconfirmed' ? bodyStyle : errorStyle}>
+      {t(snapshot.callbackFeedback)}
+    </p>}
     {status.status === 'error' || status.status === 'reauth-required'
       ? <p style={errorStyle}>{status.message}</p>
       : null}
     {operationError === undefined ? null : <p style={errorStyle}>{operationError}</p>}
     {status.status === 'remote-web-origin-not-trusted' ? (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <p style={errorStyle}>{t('remoteOriginDescription')}</p>
-        <p style={bodyStyle}>{t('remoteOriginCommandHelp')}</p>
-        <code style={commandStyle}>{trustedOriginCommand}</code>
-        <div style={rowStyle}>
-          <button type="button" style={buttonStyle} onClick={() => { void copyTrustedOriginCommand() }}>
-            {copied ? t('remoteOriginCopied') : t('remoteOriginCopy')}
-          </button>
-          {copyFailed ? <span style={errorStyle}>{t('remoteOriginCopyFailed')}</span> : null}
-        </div>
+        <p style={errorStyle}>{t(desktop ? 'desktopOriginDescription' : 'remoteOriginDescription')}</p>
+        <p style={bodyStyle}>{t(desktop ? 'desktopOriginDiagnosticsHelp' : 'remoteOriginCommandHelp')}</p>
+        {trustedOriginCommand === undefined ? null : <>
+          <code style={commandStyle}>{trustedOriginCommand}</code>
+          <div style={rowStyle}>
+            <button type="button" style={buttonStyle} onClick={() => { void copyTrustedOriginCommand() }}>
+              {copied ? t('remoteOriginCopied') : t('remoteOriginCopy')}
+            </button>
+            {copyFailed ? <span style={errorStyle}>{t('remoteOriginCopyFailed')}</span> : null}
+          </div>
+        </>}
       </div>
     ) : null}
   </>
@@ -409,7 +454,7 @@ export function OpenAICodexSettings({ t, configScope, updater, account, embedded
       ? t('modelsModuleDefault')
       : t('modelsModuleSelected', { count: config.models.length })
     if (module === 'network') return t(config?.enableProxy === true ? 'networkModuleProxy' : 'networkModuleDirect')
-    const count = config === undefined ? 0 : [config.enableSearch, config.enableImageTool, config.enableImageGeneration, config.enableAutoReview].filter(Boolean).length
+    const count = config === undefined ? 0 : [config.enableSearch, (config.newSessionSpeedMode ?? (config.enableNewSessionFastMode ? 'fast' : 'standard')) !== 'standard', (config.newSubagentSpeedMode ?? (config.enableNewSubagentFastMode ? 'fast' : 'standard')) !== 'standard', config.enableNativeCompaction, config.enableImageTool, config.enableImageGeneration, config.enableAutoReview].filter(Boolean).length
     return t('capabilitiesModuleEnabled', { count })
   }
 
@@ -426,6 +471,7 @@ export function OpenAICodexSettings({ t, configScope, updater, account, embedded
       )}
       <div style={embedded ? embeddedCardStyle : cardStyle}>
         {accountOnly || updater === undefined ? null : <OpenAICodexUpdateSettings t={t} updater={updater} />}
+        {accountOnly ? null : <OpenAICodexRuntimeIdentity t={t} />}
         {accountOnly ? null : (
           <div style={moduleTabsStyle} role="tablist" aria-label={t('settingsModules')}>
             {SETTINGS_MODULES.map((module, index) => (
@@ -458,7 +504,7 @@ export function OpenAICodexSettings({ t, configScope, updater, account, embedded
           </div>
         </div>
         <AccountManager t={t} store={store} snapshot={snapshot} />
-        <AccountFeedback t={t} snapshot={snapshot} />
+        <AccountFeedback t={t} snapshot={snapshot} store={store} />
         {status.status === 'signed-in'
           ? <UsageLimits
               usage={status.usage}

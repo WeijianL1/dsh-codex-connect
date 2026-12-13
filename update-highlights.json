@@ -96,6 +96,78 @@
     {
       "version": "0.1.0-alpha.4.28",
       "highlights": []
+    },
+    {
+      "version": "0.1.0-alpha.4.29",
+      "highlights": []
+    },
+    {
+      "version": "0.1.0-alpha.4.33",
+      "highlights": ["runtime-compatibility"]
+    },
+    {
+      "version": "0.1.0-alpha.4.34",
+      "highlights": ["runtime-compatibility", "image-model-hint"]
+    },
+    {
+      "version": "0.1.0-alpha.4.35",
+      "highlights": ["luna-reserve"]
+    },
+    {
+      "version": "0.1.0-alpha.4.36",
+      "highlights": ["image-generation"]
+    },
+    {
+      "version": "0.1.0-alpha.4.43",
+      "highlights": ["runtime-compatibility"]
+    },
+    {
+      "version": "0.1.0-alpha.4.45",
+      "highlights": ["image-generation"]
+    },
+    {
+      "version": "0.1.0-alpha.4.46",
+      "highlights": ["proxy-connection"]
+    },
+    {
+      "version": "0.1.0-alpha.4.47",
+      "highlights": ["runtime-compatibility"]
+    },
+    {
+      "version": "0.1.0-alpha.4.48",
+      "highlights": ["image-generation", "quota-fast-mode"]
+    },
+    {
+      "version": "0.2.0-alpha.2",
+      "highlights": ["runtime-compatibility", "image-generation"]
+    },
+    {
+      "version": "0.2.0-alpha.6",
+      "highlights": ["runtime-compatibility", "search-route"]
+    },
+    {
+      "version": "0.2.0-alpha.7",
+      "highlights": []
+    },
+    {
+      "version": "0.2.0-alpha.8",
+      "highlights": ["quota-fast-mode"]
+    },
+    {
+      "version": "0.2.0-alpha.9",
+      "highlights": []
+    },
+    {
+      "version": "0.2.0-alpha.10",
+      "highlights": ["runtime-compatibility", "quota-fast-mode"]
+    },
+    {
+      "version": "0.2.0-alpha.11",
+      "highlights": ["runtime-compatibility"]
+    },
+    {
+      "version": "0.2.0-alpha.12",
+      "highlights": ["runtime-compatibility"]
     }
   ]
 }
